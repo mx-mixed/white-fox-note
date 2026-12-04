@@ -1,0 +1,415 @@
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    cell::Cell,
+    io,
+    mem::size_of,
+    ptr::null_mut,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        HiDpi::GetDpiForWindow,
+        Shell::{
+            ABE_LEFT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
+            DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SetWindowSubclass,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+
+const BAR_MESSAGE: u32 = WM_APP + 17;
+const BAR_WIDTH: i32 = 216;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static BAR_CHANGED: AtomicBool = AtomicBool::new(false);
+static SHELL_RESTARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn hwnd(window: &slint::Window) -> Option<HWND> {
+    match window.window_handle().window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+        _ => None,
+    }
+}
+
+pub fn tool_window(handle: HWND, owner: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        SetWindowLongPtrW(
+            handle,
+            GWL_EXSTYLE,
+            (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize,
+        );
+        if !owner.is_null() {
+            SetWindowLongPtrW(handle, GWLP_HWNDPARENT, owner as isize);
+        }
+    }
+}
+
+pub fn rect(handle: HWND) -> Option<RECT> {
+    let mut bounds = RECT::default();
+    (unsafe { GetWindowRect(handle, &mut bounds) } != 0).then_some(bounds)
+}
+
+pub fn scale(handle: HWND, dip: i32) -> i32 {
+    let dpi = unsafe { GetDpiForWindow(handle) }.max(96);
+    (dip * dpi as i32 + 48) / 96
+}
+
+pub fn place(handle: HWND, bounds: RECT, show: bool) -> bool {
+    let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { 0 };
+    (unsafe {
+        SetWindowPos(
+            handle,
+            HWND_TOPMOST,
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+            flags,
+        )
+    }) != 0
+}
+
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+thread_local! {
+    static POPUP_WINDOWS: Cell<(HWND, HWND)> = const { Cell::new((null_mut(), null_mut())) };
+    static DISMISS_POPUP: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct ClickAway(HHOOK);
+
+impl ClickAway {
+    pub fn watch(sidebar: HWND, popup: HWND) -> Self {
+        POPUP_WINDOWS.set((sidebar, popup));
+        Self(unsafe {
+            SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(watch_click),
+                GetModuleHandleW(null_mut()),
+                0,
+            )
+        })
+    }
+
+    pub fn take_dismissal(&self) -> bool {
+        DISMISS_POPUP.replace(false)
+    }
+}
+
+impl Drop for ClickAway {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                UnhookWindowsHookEx(self.0);
+            }
+        }
+        POPUP_WINDOWS.set((null_mut(), null_mut()));
+        DISMISS_POPUP.set(false);
+    }
+}
+
+unsafe extern "system" fn watch_click(code: i32, message: WPARAM, event: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32
+        && matches!(
+            message as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        )
+    {
+        let point = unsafe { (*(event as *const MSLLHOOKSTRUCT)).pt };
+        let (sidebar, popup) = POPUP_WINDOWS.get();
+        // Sidebar actions decide whether to dismiss the current panel or replace it.
+        let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        if hit != sidebar && hit != popup {
+            DISMISS_POPUP.set(true);
+        }
+    }
+    // The target window still receives the original click.
+    unsafe { CallNextHookEx(null_mut(), code, message, event) }
+}
+
+fn monitor() -> io::Result<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe {
+        let primary = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        GetMonitorInfoW(primary, &mut info.monitorInfo)
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(info)
+    }
+}
+
+pub fn work_area() -> io::Result<RECT> {
+    Ok(monitor()?.monitorInfo.rcWork)
+}
+
+pub struct Bar {
+    handle: HWND,
+    registered: bool,
+    observed: Option<([i32; 4], [i32; 4], i32, bool)>,
+    bounds: RECT,
+    device: Option<String>,
+    visible: bool,
+    edge_since: Option<Instant>,
+    left_since: Option<Instant>,
+    retry_at: Instant,
+}
+
+impl Bar {
+    pub fn new(handle: HWND) -> Self {
+        tool_window(handle, null_mut());
+        unsafe {
+            TASKBAR_CREATED.store(
+                RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+                Relaxed,
+            );
+            SetWindowSubclass(handle, Some(bar_proc), 1, 0);
+        }
+        Self {
+            handle,
+            registered: false,
+            observed: None,
+            bounds: RECT::default(),
+            device: None,
+            visible: true,
+            edge_since: None,
+            left_since: None,
+            retry_at: Instant::now(),
+        }
+    }
+
+    pub fn handle(&self) -> HWND {
+        self.handle
+    }
+
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    pub fn update(&mut self, auto_hide: bool, panel: Option<HWND>) -> io::Result<bool> {
+        let info = monitor()?;
+        let area = info.monitorInfo.rcWork;
+        let screen = info.monitorInfo.rcMonitor;
+        let width = scale(self.handle, BAR_WIDTH).min((area.right - screen.left - 1).max(1));
+        let now = Instant::now();
+        if SHELL_RESTARTED.swap(false, Relaxed) {
+            self.registered = false;
+            self.observed = None;
+        }
+        let previous_mode = self.observed.map(|(_, _, _, mode)| mode);
+        let observed = (coords(screen), coords(area), width, auto_hide);
+        let dirty = BAR_CHANGED.swap(false, Relaxed) || self.observed != Some(observed);
+        if auto_hide {
+            self.release();
+        } else if !self.registered && now >= self.retry_at {
+            self.retry_at = now + Duration::from_secs(1);
+            let mut data = self.appbar();
+            self.registered = unsafe { SHAppBarMessage(ABM_NEW, &mut data) } != 0;
+            self.observed = None;
+        }
+
+        if dirty || self.observed.is_none() {
+            let mut bounds = RECT {
+                left: area.left,
+                top: area.top,
+                right: area.left + width,
+                bottom: area.bottom,
+            };
+            if self.registered {
+                let mut data = self.appbar();
+                data.rc = RECT {
+                    left: screen.left,
+                    top: screen.top,
+                    right: screen.left + width,
+                    bottom: screen.bottom,
+                };
+                unsafe {
+                    SHAppBarMessage(ABM_QUERYPOS, &mut data);
+                    data.rc.right = data.rc.left + width;
+                    if SHAppBarMessage(ABM_SETPOS, &mut data) != 0 {
+                        bounds = data.rc;
+                    } else {
+                        self.release();
+                    }
+                }
+            }
+            self.device = self.registered.then(|| {
+                let end = info
+                    .szDevice
+                    .iter()
+                    .position(|ch| *ch == 0)
+                    .unwrap_or(info.szDevice.len());
+                String::from_utf16_lossy(&info.szDevice[..end])
+            });
+            self.observed = Some(observed);
+            if coords(bounds) != coords(self.bounds) {
+                self.bounds = bounds;
+                if !place(self.handle, bounds, false) {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+        }
+
+        if !auto_hide {
+            self.set_visible(true);
+            self.edge_since = None;
+            self.left_since = None;
+            return Ok(false);
+        }
+
+        if previous_mode != Some(true) {
+            self.set_visible(false);
+            self.edge_since = None;
+            self.left_since = None;
+            return Ok(true);
+        }
+        let mut pointer = POINT::default();
+        if unsafe { GetCursorPos(&mut pointer) } == 0 {
+            return Ok(false);
+        }
+        if self.visible {
+            let over_panel = panel
+                .and_then(rect)
+                .is_some_and(|bounds| contains(bounds, pointer));
+            if contains(self.bounds, pointer) || over_panel {
+                self.left_since = None;
+            } else if now.duration_since(*self.left_since.get_or_insert(now))
+                >= Duration::from_millis(420)
+            {
+                self.set_visible(false);
+                self.edge_since = None;
+                return Ok(true);
+            }
+        } else if pointer.x >= screen.left
+            && pointer.x < screen.left + 3
+            && pointer.y >= self.bounds.top
+            && pointer.y < self.bounds.bottom
+        {
+            if now.duration_since(*self.edge_since.get_or_insert(now)) >= Duration::from_millis(170)
+            {
+                self.set_visible(true);
+                self.left_since = None;
+            }
+        } else {
+            self.edge_since = None;
+        }
+        Ok(false)
+    }
+
+    pub fn position_panel(
+        &self,
+        panel: HWND,
+        anchor: Option<f32>,
+        height_dip: i32,
+    ) -> io::Result<()> {
+        let area = monitor()?.monitorInfo.rcWork;
+        let width = scale(self.handle, 368).min(area.right - area.left);
+        let height = scale(self.handle, height_dip).min(area.bottom - area.top);
+        let left = self.bounds.right.min(area.right - width);
+        let requested_top = anchor.map_or(area.bottom - height - scale(self.handle, 12), |y| {
+            self.bounds.top + scale(self.handle, y.round() as i32)
+        });
+        let top = requested_top.clamp(area.top, area.bottom - height);
+        let bounds = RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        if rect(panel).is_some_and(|current| coords(current) == coords(bounds))
+            || place(panel, bounds, true)
+        {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn appbar(&self) -> APPBARDATA {
+        APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: self.handle,
+            uCallbackMessage: BAR_MESSAGE,
+            uEdge: ABE_LEFT,
+            ..APPBARDATA::default()
+        }
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        if visible != self.visible {
+            if visible {
+                unsafe {
+                    ShowWindow(self.handle, SW_SHOWNOACTIVATE);
+                    SetWindowPos(
+                        self.handle,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            } else {
+                unsafe {
+                    ShowWindow(self.handle, SW_HIDE);
+                }
+            }
+            self.visible = visible;
+        }
+    }
+
+    fn release(&mut self) {
+        if self.registered {
+            unsafe {
+                SHAppBarMessage(ABM_REMOVE, &mut self.appbar());
+            }
+            self.registered = false;
+            self.device = None;
+        }
+    }
+}
+
+impl Drop for Bar {
+    fn drop(&mut self) {
+        self.release();
+        unsafe {
+            RemoveWindowSubclass(self.handle, Some(bar_proc), 1);
+        }
+    }
+}
+
+fn coords(bounds: RECT) -> [i32; 4] {
+    [bounds.left, bounds.top, bounds.right, bounds.bottom]
+}
+
+fn contains(bounds: RECT, point: POINT) -> bool {
+    point.x >= bounds.left
+        && point.x < bounds.right
+        && point.y >= bounds.top
+        && point.y < bounds.bottom
+}
+
+unsafe extern "system" fn bar_proc(
+    handle: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if message == BAR_MESSAGE && wparam == ABN_POSCHANGED as usize {
+        BAR_CHANGED.store(true, Relaxed);
+    } else if message == TASKBAR_CREATED.load(Relaxed) && message != 0 {
+        SHELL_RESTARTED.store(true, Relaxed);
+    }
+    unsafe { DefSubclassProc(handle, message, wparam, lparam) }
+}

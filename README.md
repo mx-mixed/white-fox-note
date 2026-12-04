@@ -1,0 +1,45 @@
+# 白狐标签
+
+Windows 10 / 11 x64 桌面侧栏。界面使用 Rust 和 Slint，右侧保留为 Windows 应用工作区。
+
+[下载 Windows x64 免安装版](https://github.com/mx-mixed/white-fox-note/releases/latest)
+
+## 使用
+
+- 解压下载的 ZIP，再双击 `white-fox-note.exe`。点击左侧黄色标签可查看状态和任务，点击任务可执行预设命令，点击任务右侧的结果按钮可展开输出。
+- 灰蓝、橙、绿、红分别表示待处理、处理中、已完成、失败。把鼠标放到状态格上可查看状态名称。点击详情里横排的按钮可改状态，点击弹窗外的空白处或其他窗口可关闭详情。
+- 左下角切换常驻和自动隐藏。常驻时，Windows 为左栏预留宽度。自动隐藏时，鼠标停在主屏幕左边缘约 0.17 秒可唤出，离开侧栏和详情后自动收起。
+- 右下角打开设置。用「编辑标签和任务」打开配置，用「重新读取配置」应用改动。左侧顺序来自配置里 `labels` 的顺序。
+
+## 配置
+
+首次启动会在 `%LOCALAPPDATA%\WhiteFoxNote` 写入 `labels.json`。可以按 [示例配置](labels.example.json) 修改。
+
+每条标签有唯一的 `id`、`title`、可选的 `description`、初始 `status` 和 `tasks`。状态值为 `pending`、`working`、`done` 或 `failed`。
+
+每个任务有标签内唯一的 `id`、`title` 和 `program`。通过 `args` 指定参数数组，通过 `cwd` 指定工作目录。相对的 `cwd` 从配置文件所在目录解析。比如 PowerShell 脚本可将 `program` 设为 `powershell.exe`，把 `"-NoProfile", "-File", "C:\\scripts\\build.ps1"` 放入 `args`。任务在点击后按当前 Windows 用户权限执行。
+
+示例中的「连接远程电脑」使用 `mstsc.exe` 和本机回环地址 `/v:localhost:53389`。使用时可以替换为自己的服务器地址。启用 `fit_work_area` 后，详情会显示主屏幕工作区的宽高。连接窗口在该工作区最大化，常驻侧栏和任务栏所占空间会自动扣除。远程桌面通过 Windows 凭据管理器使用为服务器保存的用户名和密码。
+
+自动隐藏设置和已处理的标签状态保存在同目录下的 `preferences.json`。保留标签的 `id` 可在改名或调整顺序后沿用状态。启动参数 `--data-dir <路径>` 可指定配置目录。
+
+## DisplayWeave
+
+侧栏使用 Windows AppBar 为普通最大化窗口预留工作区。内置的 [DisplayWeave 分区引擎](https://github.com/alexchaoss/DisplayWeave/blob/5290ade2e12b3e74db9789a24c6329c95a6b737b/docs/engine.md) 在独立后台进程中使用同一工作区，从外部调整支持的无边框全屏窗口。硬件独占全屏由游戏和显卡控制。上游授权见 [DisplayWeave-LICENSE.txt](engine/DisplayWeave-LICENSE.txt)。
+
+独立版 DisplayWeave 正在运行时，白狐标签仍可通过 Windows 预留工作区，无边框全屏遵循独立版的配置。退出独立版后，白狐标签会在常驻模式下自动启用内置引擎。白狐标签切到自动隐藏时会释放 AppBar 和内置分区。
+
+## 构建
+
+需要 Windows x64、Rust 1.95、Git 和 Windows 自带的 .NET Framework 4.x 编译器。首次构建会获取固定修订的 DisplayWeave 源码，编译后的引擎会嵌入应用。
+
+```powershell
+cargo build --locked --release
+Start-Process .\target\release\white-fox-note.exe
+```
+
+## 许可
+
+白狐标签采用 [MIT 许可证](LICENSE)。DisplayWeave 和 Slint 各自适用其许可证。
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)

@@ -1,0 +1,437 @@
+import { ScrollView } from "std-widgets.slint";
+
+export struct LabelRow { title: string, status: string, tone: color }
+export struct TaskRow { title: string, state: string, tone: color, running: bool, hint: string, has-result: bool }
+export struct StatusOption { title: string, tone: color }
+
+component FoxMark inherits Rectangle {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: #ffdf78;
+    Path {
+        x: 6px; y: 5px;
+        width: 20px; height: 22px;
+        viewbox-width: 20; viewbox-height: 22;
+        fill: #252520;
+        commands: "M 1 2 L 7 6 L 13 6 L 19 2 L 18 13 L 10 20 L 2 13 Z";
+    }
+    Path {
+        x: 6px; y: 5px;
+        width: 20px; height: 22px;
+        viewbox-width: 20; viewbox-height: 22;
+        fill: #fffaeb;
+        commands: "M 4 10 L 9 13 L 7 15 L 4 13 Z M 16 10 L 11 13 L 13 15 L 16 13 Z";
+    }
+}
+
+component Tap inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    out property <bool> hovered: hit.has-hover;
+    out property <bool> focused: keys.has-focus;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+component IconButton inherits Tap {
+    in property <string> icon;
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    border-width: root.focused ? 1px : 0px;
+    border-color: #77633a;
+    background: root.hovered ? #25252016 : transparent;
+    Text {
+        text: root.icon;
+        font-size: 19px;
+        color: #252520;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component SidebarButton inherits Tap {
+    in property <bool> accent;
+    height: 34px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: root.focused ? #77633a : (root.accent ? #ba9951 : #b6b5aa);
+    background: root.accent
+        ? (root.hovered ? #ffdb68 : #ffe38a)
+        : (root.hovered ? #f6f5ee : #e9e8e1);
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        font-size: 12px;
+        font-weight: 650;
+        color: #252520;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Hint inherits Rectangle {
+    in property <string> text;
+    border-radius: 7px;
+    background: #2b2b27;
+    Text {
+        x: 10px; y: 4px;
+        width: parent.width - 20px;
+        height: parent.height - 8px;
+        text: root.text;
+        color: #fffbee;
+        font-size: 11px;
+        wrap: word-wrap;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
+component StatusButton inherits Tap {
+    in property <color> tone;
+    in property <bool> selected;
+    horizontal-stretch: 1;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: root.selected || root.focused ? root.tone : #d4cfc4;
+    background: root.selected ? root.tone.with-alpha(0.19) :
+        (root.hovered ? root.tone.with-alpha(0.10) : #fbfaf6);
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+        Rectangle {
+            width: 6px; height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.tone;
+        }
+        Text {
+            text: root.label;
+            font-size: 12px;
+            font-weight: root.selected ? 700 : 500;
+            color: root.enabled || root.selected ? #24231f : #635e55;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component Sidebar inherits Window {
+    title: "白狐标签";
+    no-frame: true;
+    always-on-top: true;
+    background: #deddd7;
+    default-font-family: "Microsoft YaHei UI";
+    preferred-width: 216px;
+    preferred-height: 600px;
+    in property <[LabelRow]> labels;
+    in property <int> selected: -1;
+    in property <bool> auto-hide;
+    private property <string> row-hint;
+    private property <string> hint: mode.hovered
+        ? (root.auto-hide ? "为左栏预留屏幕空间" : "贴边唤出，离开收起")
+        : root.row-hint;
+    callback open-label(int, length);
+    callback open-settings();
+    callback toggle-mode();
+    callback dismiss-panel();
+
+    TouchArea { clicked => { root.dismiss-panel(); } }
+    FoxMark { x: 16px; y: 19px; }
+    Text {
+        x: 58px; y: 19px;
+        height: 32px;
+        text: "白狐标签";
+        color: #22221f;
+        font-size: 17px;
+        font-weight: 750;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        x: 16px; y: 66px;
+        width: parent.width - 32px; height: 1px;
+        background: #c6c5bc;
+    }
+    labels-view := ScrollView {
+        x: 10px; y: 100px;
+        width: parent.width - 20px; height: max(0px, parent.height - 184px);
+        content-width: self.width;
+        content-height: max(self.visible-height, label-list.preferred-height);
+        TouchArea {
+            width: labels-view.content-width;
+            height: labels-view.content-height;
+            clicked => { root.dismiss-panel(); }
+        }
+        label-list := VerticalLayout {
+            alignment: start;
+            padding-left: 6px;
+            padding-right: 12px;
+            spacing: 9px;
+            for row[i] in root.labels: track := Rectangle {
+                height: 49px;
+                tap := Tap {
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    label: row.title + " · " + row.status;
+                    border-radius: 7px;
+                    border-width: tap.focused || root.selected == i ? 1px : 0px;
+                    border-color: #9b7837;
+                    background: tap.hovered || root.selected == i ? #ffdb68 : #ffe38a;
+                    clicked => { root.open-label(i, self.absolute-position.y); }
+                    changed hovered => {
+                        if self.hovered { root.row-hint = row.status; }
+                        else if root.row-hint == row.status { root.row-hint = ""; }
+                    }
+                    Text {
+                        x: 11px;
+                        width: parent.width - 22px; height: parent.height;
+                        text: row.title;
+                        color: #21211d;
+                        font-size: 14px;
+                        font-weight: 650;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+                slot := Rectangle {
+                    x: parent.width - 12px;
+                    width: 12px; height: parent.height;
+                    border-radius: 4px;
+                    background: #c7c6bd;
+                    Rectangle {
+                        x: 2px; y: 2px;
+                        width: 8px; height: parent.height - 4px;
+                        border-radius: 3px;
+                        background: row.tone;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-label(i, tap.absolute-position.y); }
+                        changed has-hover => {
+                            if self.has-hover { root.row-hint = row.status; }
+                            else if root.row-hint == row.status { root.row-hint = ""; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Rectangle {
+        x: 16px; y: parent.height - 57px;
+        width: parent.width - 32px; height: 1px;
+        background: #c6c5bc;
+    }
+    mode := SidebarButton {
+        x: 16px; y: parent.height - 45px;
+        width: 104px;
+        label: root.auto-hide ? "固定到左侧" : "自动隐藏";
+        clicked => { root.toggle-mode(); }
+    }
+    SidebarButton {
+        x: parent.width - 88px; y: parent.height - 45px;
+        width: 72px;
+        accent: true;
+        label: "设置";
+        clicked => { root.open-settings(); }
+    }
+    if root.hint != "": Hint {
+        x: 16px; y: parent.height - 84px;
+        width: parent.width - 32px; height: 23px;
+        text: root.hint;
+    }
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px; height: parent.height;
+        background: #aaa99e;
+    }
+}
+
+component ActionRow inherits Tap {
+    in property <string> title;
+    in property <string> accessory: "›";
+    in property <color> accessory-color: #514d40;
+    label: root.title;
+    height: 42px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: root.focused ? #a17b34 : #ddd8cd;
+    background: root.hovered ? #f8edcc : #fbfaf6;
+    Text {
+        x: 12px;
+        width: parent.width - 112px; height: parent.height;
+        text: root.title;
+        color: #24231f;
+        font-size: 13px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    Text {
+        x: parent.width - 94px;
+        width: 80px; height: parent.height;
+        text: root.accessory;
+        color: root.accessory-color;
+        font-size: 12px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+export component Panel inherits Window {
+    title: "白狐标签 · 详情";
+    no-frame: true;
+    always-on-top: true;
+    background: #efede7;
+    default-font-family: "Microsoft YaHei UI";
+    preferred-width: 368px;
+    preferred-height: 454px;
+    in property <bool> settings;
+    in property <bool> auto-hide;
+    in property <string> heading;
+    in property <string> description;
+    in property <int> status-index;
+    in property <[StatusOption]> status-options;
+    in property <bool> running;
+    in property <[TaskRow]> tasks;
+    in property <string> output;
+    in property <string> notice;
+    in property <string> desktop-hint;
+    private property <string> command-hint;
+    callback dismiss();
+    callback choose-status(int);
+    callback run-task(int);
+    callback show-result(int);
+    callback toggle-mode();
+    callback edit-config();
+    callback reload-config();
+    callback quit();
+
+    Rectangle {
+        width: parent.width; height: parent.height;
+        border-color: #aca799; border-width: 1px;
+    }
+    Rectangle {
+        x: 1px; y: 1px;
+        width: parent.width - 2px; height: 63px;
+        background: #ffe28b;
+        Text {
+            x: 16px;
+            width: parent.width - 70px; height: parent.height;
+            text: root.settings ? "设置" : root.heading;
+            color: #26231b; font-size: 19px; font-weight: 720;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        IconButton {
+            x: parent.width - 45px; y: 14px;
+            icon: "×"; label: "关闭";
+            clicked => { root.dismiss(); }
+        }
+    }
+    ScrollView {
+        x: 10px; y: 74px;
+        width: parent.width - 20px; height: max(0px, parent.height - 84px);
+        content-width: self.width;
+        VerticalLayout {
+            alignment: start;
+            padding: 6px;
+            padding-right: 11px;
+            padding-bottom: 12px;
+            spacing: 9px;
+            if root.settings: ActionRow {
+                title: "自动隐藏";
+                accessory: root.auto-hide ? "开启" : "关闭";
+                accessory-color: root.auto-hide ? #327557 : #70695b;
+                clicked => { root.toggle-mode(); }
+            }
+            if root.settings: ActionRow { title: "编辑标签和任务"; clicked => { root.edit-config(); } }
+            if root.settings: ActionRow { title: "重新读取配置"; clicked => { root.reload-config(); } }
+            if root.settings: engine-info := ActionRow {
+                title: "DisplayWeave";
+                accessory: "ⓘ";
+                enabled: false;
+                TouchArea {
+                    changed has-hover => { root.command-hint = self.has-hover ? root.desktop-hint : ""; }
+                }
+            }
+            if root.settings: ActionRow { title: "退出白狐标签"; clicked => { root.quit(); } }
+            if !root.settings && root.description != "": Text {
+                text: root.description; color: #4e493e;
+                font-size: 13px; wrap: word-wrap;
+            }
+            if !root.settings: HorizontalLayout {
+                height: 36px;
+                spacing: 6px;
+                for status[index] in root.status-options: StatusButton {
+                    label: status.title;
+                    tone: status.tone;
+                    selected: index == root.status-index;
+                    enabled: !root.running;
+                    clicked => { root.choose-status(index); }
+                }
+            }
+            for task[i] in root.tasks: HorizontalLayout {
+                spacing: 5px;
+                task-row := ActionRow {
+                    title: task.title;
+                    accessory: task.running ? "运行中" : (task.state == "" ? "运行" : task.state + " · 重跑");
+                    accessory-color: task.tone;
+                    enabled: !task.running;
+                    clicked => { root.run-task(i); }
+                    changed hovered => {
+                        if self.hovered { root.command-hint = task.hint; }
+                        else if root.command-hint == task.hint { root.command-hint = ""; }
+                    }
+                }
+                if task.has-result: IconButton {
+                    icon: "≡"; label: "查看运行结果";
+                    clicked => { root.show-result(i); }
+                }
+            }
+            if !root.settings && root.tasks.length == 0: Text {
+                text: "暂无任务"; font-size: 12px; color: #615b4f;
+            }
+            if root.notice != "" && root.settings: Text {
+                text: root.notice; wrap: word-wrap; font-size: 12px; color: #5a4c32;
+            }
+            if !root.settings && root.output != "": Rectangle {
+                min-height: result.preferred-height + 20px;
+                border-radius: 6px;
+                background: #e1ded4;
+                result := Text {
+                    x: 10px; y: 10px;
+                    width: parent.width - 20px;
+                    text: root.output;
+                    color: #343129;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    if root.command-hint != "": Hint {
+        x: 16px; y: parent.height - 63px;
+        width: parent.width - 32px; height: 48px;
+        text: root.command-hint;
+    }
+}

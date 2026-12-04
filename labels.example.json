@@ -1,0 +1,36 @@
+{
+  "labels": [
+    {
+      "id": "remote-desktop",
+      "title": "连接远程电脑",
+      "tasks": [
+        { "id": "connect", "title": "连接", "program": "mstsc.exe", "args": ["/v:localhost:53389"], "fit_work_area": true }
+      ]
+    },
+    {
+      "id": "today",
+      "title": "今日事项",
+      "description": "先看今日安排，再开始处理。",
+      "status": "pending",
+      "tasks": [
+        { "id": "check", "title": "检查任务环境", "program": "cmd.exe", "args": ["/d", "/c", "echo", "White Fox is ready."] },
+        { "id": "clock", "title": "查看当前时间", "program": "cmd.exe", "args": ["/d", "/c", "time", "/t"] }
+      ]
+    },
+    {
+      "id": "build",
+      "title": "项目构建",
+      "description": "把常用的检查或构建命令放在这里。",
+      "status": "working",
+      "tasks": [
+        { "id": "location", "title": "查看工作目录", "program": "cmd.exe", "args": ["/d", "/c", "cd"] }
+      ]
+    },
+    {
+      "id": "archive",
+      "title": "待归档",
+      "status": "done",
+      "tasks": []
+    }
+  ]
+}
