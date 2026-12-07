@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 
 export struct LabelRow { title: string, status: string, tone: color }
-export struct TaskRow { title: string, state: string, tone: color, running: bool, hint: string, has-result: bool }
+export struct TaskRow { title: string, state: string, tone: color, running: bool, has-result: bool }
 export struct StatusOption { title: string, tone: color }
 
 component FoxMark inherits Rectangle {
@@ -311,12 +311,12 @@ export component Panel inherits Window {
     in property <string> description;
     in property <int> status-index;
     in property <[StatusOption]> status-options;
-    in property <bool> running;
+    in property <bool> status-update-running;
     in property <[TaskRow]> tasks;
     in property <string> output;
     in property <string> notice;
     in property <string> desktop-hint;
-    private property <string> command-hint;
+    private property <bool> engine-info-hovered;
     callback dismiss();
     callback choose-status(int);
     callback run-task(int);
@@ -371,7 +371,7 @@ export component Panel inherits Window {
                 accessory: "ⓘ";
                 enabled: false;
                 TouchArea {
-                    changed has-hover => { root.command-hint = self.has-hover ? root.desktop-hint : ""; }
+                    changed has-hover => { root.engine-info-hovered = self.has-hover; }
                 }
             }
             if root.settings: ActionRow { title: "退出白狐标签"; clicked => { root.quit(); } }
@@ -386,22 +386,18 @@ export component Panel inherits Window {
                     label: status.title;
                     tone: status.tone;
                     selected: index == root.status-index;
-                    enabled: !root.running;
+                    enabled: !root.status-update-running;
                     clicked => { root.choose-status(index); }
                 }
             }
             for task[i] in root.tasks: HorizontalLayout {
                 spacing: 5px;
-                task-row := ActionRow {
+                ActionRow {
                     title: task.title;
                     accessory: task.running ? "运行中" : (task.state == "" ? "运行" : task.state + " · 重跑");
                     accessory-color: task.tone;
                     enabled: !task.running;
                     clicked => { root.run-task(i); }
-                    changed hovered => {
-                        if self.hovered { root.command-hint = task.hint; }
-                        else if root.command-hint == task.hint { root.command-hint = ""; }
-                    }
                 }
                 if task.has-result: IconButton {
                     icon: "≡"; label: "查看运行结果";
@@ -429,9 +425,9 @@ export component Panel inherits Window {
             }
         }
     }
-    if root.command-hint != "": Hint {
+    if root.settings && root.engine-info-hovered && root.desktop-hint != "": Hint {
         x: 16px; y: parent.height - 63px;
         width: parent.width - 32px; height: 48px;
-        text: root.command-hint;
+        text: root.desktop-hint;
     }
 }

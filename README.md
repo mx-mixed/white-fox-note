@@ -19,6 +19,25 @@ Windows 10 / 11 x64 桌面侧栏。界面使用 Rust 和 Slint，右侧保留为
 
 每个任务有标签内唯一的 `id`、`title` 和 `program`。通过 `args` 指定参数数组，通过 `cwd` 指定工作目录。相对的 `cwd` 从配置文件所在目录解析。比如 PowerShell 脚本可将 `program` 设为 `powershell.exe`，把 `"-NoProfile", "-File", "C:\\scripts\\build.ps1"` 放入 `args`。任务在点击后按当前 Windows 用户权限执行。
 
+任务可以设置 `"update_status": true`，让标签在任务运行时显示「处理中」，并在任务完成后按启用状态更新的任务结果显示「已完成」或「失败」。该字段默认为 `false`，任务结果仍显示在详情里，标签状态可手动切换。
+
+`complete_on` 决定任务何时结束，两种模式都能搭配 `update_status`。默认值 `"exit"` 等进程退出后按退出码判断成功或失败，并收集控制台输出。`"start"` 在进程成功启动后立即完成，详情显示启动结果，适合打开远程桌面或其他持续运行的程序。修改此字段会在下一次执行任务时生效。
+
+### 动态任务参数
+
+在 `labels.json` 里添加与 `labels` 同级的 `variables`。示例配置提供 `today` 和 `yesterday`，使用本机日期，输出格式为 `yyyy-MM-dd`。把下面这项加到对应标签的 `tasks` 中，即可在运行脚本时传入昨天的日期。
+
+```json
+{
+  "id": "daily-report",
+  "title": "生成日报",
+  "program": "powershell.exe",
+  "args": ["-NoProfile", "-File", "C:\\scripts\\daily.ps1", "-Date", "{{yesterday}}"]
+}
+```
+
+也可以在一个参数里拼接固定文字，例如 `--date={{today}}`。变量由 `program`、`args` 和可选的 `cwd` 定义。名称以英文字母或下划线开头，可包含英文字母、数字、下划线和连字符。每次点击运行，同一个变量只执行一次，取标准输出并去掉末尾换行。变量缺失、命令失败或没有输出时，任务详情会显示原因，主命令停在启动前。
+
 示例中的「连接远程电脑」使用 `mstsc.exe` 和本机回环地址 `/v:localhost:53389`。使用时可以替换为自己的服务器地址。启用 `fit_work_area` 后，详情会显示主屏幕工作区的宽高。连接窗口在该工作区最大化，常驻侧栏和任务栏所占空间会自动扣除。远程桌面通过 Windows 凭据管理器使用为服务器保存的用户名和密码。
 
 自动隐藏设置和已处理的标签状态保存在同目录下的 `preferences.json`。保留标签的 `id` 可在改名或调整顺序后沿用状态。启动参数 `--data-dir <路径>` 可指定配置目录。

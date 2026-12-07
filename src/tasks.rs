@@ -1,10 +1,14 @@
-use crate::{config::Task, desktop};
+use crate::{
+    config::{CommandVariable, CompleteOn, Task, is_variable_name},
+    desktop,
+};
 use std::{
+    collections::{HashMap, hash_map::Entry},
     fs,
     io::{self, Read},
     os::windows::process::CommandExt,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
 };
 use windows_sys::Win32::{Foundation::RECT, System::Threading::CREATE_NO_WINDOW};
@@ -14,31 +18,73 @@ pub struct ResultView {
     pub text: String,
 }
 
-pub fn execute(task: &Task, config_dir: &Path) -> ResultView {
-    match run(task, config_dir) {
-        Ok(result) => result,
-        Err(err) => ResultView {
-            ok: false,
-            text: format!("执行失败：{err}"),
-        },
+impl ResultView {
+    fn from_result(result: io::Result<Self>) -> Self {
+        match result {
+            Ok(result) => result,
+            Err(err) => Self {
+                ok: false,
+                text: format!("执行失败：{err}"),
+            },
+        }
     }
 }
 
-fn run(task: &Task, config_dir: &Path) -> io::Result<ResultView> {
-    let cwd = task
-        .cwd
-        .as_ref()
-        .map_or_else(|| config_dir.to_owned(), |dir| config_dir.join(dir));
-    let configured = Path::new(&task.program);
+pub fn execute(
+    task: &Task,
+    variables: Option<&HashMap<String, CommandVariable>>,
+    config_dir: &Path,
+    completed: impl FnOnce(ResultView),
+) {
+    let (mut child, profile) = match launch(task, variables, config_dir) {
+        Ok(launched) => launched,
+        Err(err) => return completed(ResultView::from_result(Err(err))),
+    };
+    if task.complete_on == CompleteOn::Start {
+        completed(ResultView {
+            ok: true,
+            text: "进程已启动".into(),
+        });
+        // Keep the temporary RDP profile alive while MSTSC can still read it.
+        if profile.is_some() {
+            let _ = child.wait();
+        }
+    } else {
+        completed(ResultView::from_result(task_result(child)));
+    }
+}
+
+fn command(program: &str, cwd: Option<&Path>, config_dir: &Path) -> Command {
+    let cwd = cwd.map_or_else(|| config_dir.to_owned(), |dir| config_dir.join(dir));
+    let configured = Path::new(program);
     let program = if configured.is_relative() && configured.components().count() > 1 {
         cwd.join(configured)
     } else {
         configured.to_owned()
     };
     let mut command = Command::new(program);
-    let _rdp_profile = if task.fit_work_area {
-        let address = task
-            .remote_desktop_address()
+    command
+        .current_dir(cwd)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null());
+    command
+}
+
+fn launch(
+    task: &Task,
+    variables: Option<&HashMap<String, CommandVariable>>,
+    config_dir: &Path,
+) -> io::Result<(Child, Option<tempfile::TempDir>)> {
+    let resolved;
+    let args = if let Some(variables) = variables {
+        resolved = expand_args(&task.args, variables, config_dir)?;
+        &resolved
+    } else {
+        &task.args
+    };
+    let mut command = command(&task.program, task.cwd.as_deref(), config_dir);
+    let rdp_profile_dir = if task.fit_work_area {
+        let address = Task::remote_desktop_address(args)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少有效的远程桌面地址"))?;
         let bounds = desktop::work_area()?;
         let profile = tempfile::tempdir()?;
@@ -47,16 +93,90 @@ fn run(task: &Task, config_dir: &Path) -> io::Result<ResultView> {
         command.arg(&path);
         Some(profile)
     } else {
-        command.args(&task.args);
+        command.args(args);
         None
     };
-    let mut child = command
-        .current_dir(cwd)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+    let output = if task.complete_on == CompleteOn::Exit {
+        Stdio::piped
+    } else {
+        Stdio::null
+    };
+    let child = command.stdout(output()).stderr(output()).spawn()?;
+    Ok((child, rdp_profile_dir))
+}
+
+fn expand_args(
+    args: &[String],
+    variables: &HashMap<String, CommandVariable>,
+    config_dir: &Path,
+) -> io::Result<Vec<String>> {
+    let mut values = HashMap::new();
+    args.iter()
+        .map(|arg| {
+            let mut remaining = arg.as_str();
+            let mut expanded = String::new();
+            while let Some((prefix, token)) = remaining.split_once("{{") {
+                let Some((name, suffix)) = token.split_once("}}") else {
+                    break;
+                };
+                expanded.push_str(prefix);
+                if is_variable_name(name) {
+                    let value = match values.entry(name) {
+                        Entry::Occupied(cached) => cached.into_mut(),
+                        Entry::Vacant(slot) => {
+                            let variable = variables.get(name).ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!("未配置参数变量：{name}"),
+                                )
+                            })?;
+                            let value = resolve_variable(variable, config_dir).map_err(|err| {
+                                io::Error::new(err.kind(), format!("变量 {name}：{err}"))
+                            })?;
+                            slot.insert(value)
+                        }
+                    };
+                    expanded.push_str(value);
+                } else {
+                    expanded.push_str("{{");
+                    expanded.push_str(name);
+                    expanded.push_str("}}");
+                }
+                remaining = suffix;
+            }
+            expanded.push_str(remaining);
+            Ok(expanded)
+        })
+        .collect()
+}
+
+fn resolve_variable(variable: &CommandVariable, config_dir: &Path) -> io::Result<String> {
+    let child = command(&variable.program, variable.cwd.as_deref(), config_dir)
+        .args(&variable.args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let (status, stdout, stderr) = wait_for_output(child)?;
+    if !status.success() {
+        return Err(io::Error::other(
+            [exit_message(status), stderr.display()]
+                .into_iter()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+    }
+    if stdout.truncated {
+        return Err(io::Error::other("命令输出过长"));
+    }
+    let value = stdout.text.trim_end_matches(['\r', '\n']);
+    if value.trim().is_empty() {
+        return Err(io::Error::other("命令未输出参数值"));
+    }
+    Ok(value.to_owned())
+}
+
+fn wait_for_output(mut child: Child) -> io::Result<(ExitStatus, CapturedOutput, CapturedOutput)> {
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (status, stdout, stderr) = thread::scope(|scope| {
@@ -64,16 +184,23 @@ fn run(task: &Task, config_dir: &Path) -> io::Result<ResultView> {
         let stderr = scope.spawn(|| capture(stderr));
         (child.wait(), stdout.join().unwrap(), stderr.join().unwrap())
     });
-    let status = status?;
-    let mut lines = vec![if status.success() {
+    Ok((status?, stdout?, stderr?))
+}
+
+fn exit_message(status: ExitStatus) -> String {
+    if status.success() {
         "运行成功".into()
     } else {
         format!("退出码 {}", status.code().unwrap_or(-1))
-    }];
-    for output in [stdout?, stderr?] {
-        let output = output.trim();
+    }
+}
+
+fn task_result(child: Child) -> io::Result<ResultView> {
+    let (status, stdout, stderr) = wait_for_output(child)?;
+    let mut lines = vec![exit_message(status)];
+    for output in [stdout.display(), stderr.display()] {
         if !output.is_empty() {
-            lines.push(output.to_owned());
+            lines.push(output);
         }
     }
     Ok(ResultView {
@@ -101,6 +228,7 @@ fn rdp_profile(address: &str, bounds: RECT) -> Vec<u8> {
          desktopheight:i:{height}\r\n\
          winposstr:s:0,3,{left},{top},{right},{bottom}\r\n\
          smart sizing:i:1\r\n\
+         keyboardhook:i:1\r\n\
          prompt for credentials:i:0\r\n"
     )
     .encode_utf16()
@@ -108,7 +236,22 @@ fn rdp_profile(address: &str, bounds: RECT) -> Vec<u8> {
     .collect()
 }
 
-fn capture(mut pipe: impl Read) -> io::Result<String> {
+struct CapturedOutput {
+    text: String,
+    truncated: bool,
+}
+
+impl CapturedOutput {
+    fn display(self) -> String {
+        let mut text = self.text.trim().to_owned();
+        if self.truncated {
+            text.push_str("\n…输出已截断");
+        }
+        text
+    }
+}
+
+fn capture(mut pipe: impl Read) -> io::Result<CapturedOutput> {
     const LIMIT: usize = 8192;
     let mut kept = Vec::new();
     let mut chunk = [0; 4096];
@@ -122,11 +265,10 @@ fn capture(mut pipe: impl Read) -> io::Result<String> {
         kept.extend_from_slice(&chunk[..count.min(room)]);
         truncated |= count > room;
     }
-    let mut output = decode_output(&kept);
-    if truncated {
-        output.push_str("\n…输出已截断");
-    }
-    Ok(output)
+    Ok(CapturedOutput {
+        text: decode_output(&kept),
+        truncated,
+    })
 }
 
 fn decode_output(bytes: &[u8]) -> String {
@@ -159,6 +301,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_variable_is_resolved_once_per_run_without_splitting_arguments() {
+        let directory = tempfile::tempdir().unwrap();
+        let variables = serde_json::from_value(serde_json::json!({
+            "yesterday": {
+                "program": "powershell.exe",
+                "args": [
+                    "-NoProfile", "-NonInteractive", "-Command",
+                    "Add-Content -LiteralPath calls.txt -Value 1; '2026-12-06'"
+                ]
+            },
+            "title": {
+                "program": "powershell.exe",
+                "args": ["-NoProfile", "-NonInteractive", "-Command", "'Daily report'"]
+            }
+        }))
+        .unwrap();
+        let args = [
+            "--date={{yesterday}}",
+            "{{yesterday}}/{{yesterday}}",
+            "{{title}}",
+            "{{ .Name }}",
+        ]
+        .map(str::to_owned);
+
+        let counter = directory.path().join("calls.txt");
+        for run in 1..=2 {
+            let resolved = expand_args(&args, &variables, directory.path()).unwrap();
+            assert_eq!(
+                resolved,
+                [
+                    "--date=2026-12-06",
+                    "2026-12-06/2026-12-06",
+                    "Daily report",
+                    "{{ .Name }}",
+                ]
+            );
+            assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), run);
+        }
+    }
+
+    #[test]
+    fn failed_or_undefined_variable_stops_the_task_before_launch() {
+        let directory = tempfile::tempdir().unwrap();
+        let variables = serde_json::from_value(serde_json::json!({
+            "bad": {
+                "program": "cmd.exe",
+                "args": ["/d", "/c", "exit", "/b", "7"]
+            }
+        }))
+        .unwrap();
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "stamp",
+            "title": "Write a file",
+            "program": "powershell.exe",
+            "complete_on": "start",
+            "args": ["-NoProfile", "-NonInteractive", "-Command", "Set-Content ran.txt '{{bad}}'"]
+        }))
+        .unwrap();
+        execute(&task, Some(&variables), directory.path(), |result| {
+            assert!(!result.ok);
+            assert!(result.text.contains("变量 bad：退出码 7"));
+        });
+        task.args[3] = "Set-Content ran.txt '{{missing}}'".into();
+        execute(&task, Some(&variables), directory.path(), |result| {
+            assert!(!result.ok);
+            assert!(result.text.contains("未配置参数变量：missing"));
+        });
+        assert!(!directory.path().join("ran.txt").exists());
+    }
+
+    #[test]
+    fn start_completion_reports_launch_success_instead_of_the_exit_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut task: Task = serde_json::from_value(serde_json::json!({
+            "id": "exit-with-error",
+            "title": "Exit with error",
+            "program": "cmd.exe",
+            "args": ["/d", "/c", "exit", "/b", "7"]
+        }))
+        .unwrap();
+
+        execute(&task, None, directory.path(), |result| {
+            assert!(!result.ok);
+            assert!(result.text.contains("退出码 7"));
+        });
+        task.complete_on = CompleteOn::Start;
+        execute(&task, None, directory.path(), |result| {
+            assert!(result.ok);
+            assert_eq!(result.text, "进程已启动");
+        });
+        task.program = directory.path().join("missing.exe").display().to_string();
+        execute(&task, None, directory.path(), |result| assert!(!result.ok));
+    }
+
+    #[test]
     fn rdp_profile_maximizes_within_the_reserved_work_area() {
         let bounds = RECT {
             left: 216,
@@ -176,6 +413,7 @@ mod tests {
         assert!(profile.contains("screen mode id:i:1\r\n"));
         assert!(profile.contains("desktopwidth:i:2344\r\ndesktopheight:i:1352\r\n"));
         assert!(profile.contains("winposstr:s:0,3,216,40,2560,1392\r\n"));
+        assert!(profile.contains("keyboardhook:i:1\r\n"));
         assert!(profile.contains("prompt for credentials:i:0\r\n"));
     }
 }

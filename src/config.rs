@@ -41,10 +41,28 @@ impl Status {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub variables: Option<HashMap<String, CommandVariable>>,
     pub labels: Vec<Label>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandVariable {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+pub fn is_variable_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 #[derive(Deserialize)]
@@ -60,7 +78,7 @@ pub struct Label {
     pub tasks: Vec<Task>,
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
     pub id: String,
@@ -71,11 +89,31 @@ pub struct Task {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub fit_work_area: bool,
+    #[serde(default)]
+    pub update_status: bool,
+    #[serde(default)]
+    pub complete_on: CompleteOn,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompleteOn {
+    Start,
+    #[default]
+    Exit,
 }
 
 impl Task {
-    pub fn remote_desktop_address(&self) -> Option<&str> {
-        let [address_arg] = self.args.as_slice() else {
+    fn same_invocation(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.program == other.program
+            && self.args == other.args
+            && self.cwd == other.cwd
+            && self.fit_work_area == other.fit_work_area
+    }
+
+    pub fn remote_desktop_address(args: &[String]) -> Option<&str> {
+        let [address_arg] = args else {
             return None;
         };
         let address = address_arg.strip_prefix("/v:")?;
@@ -92,8 +130,28 @@ pub struct Preferences {
 }
 
 impl Config {
+    pub fn matching_task(&self, label_id: &str, task: &Task) -> Option<&Task> {
+        self.labels
+            .iter()
+            .find(|label| label.id == label_id)?
+            .tasks
+            .iter()
+            .find(|preset| preset.same_invocation(task))
+    }
+
     pub fn load(path: &Path) -> io::Result<Self> {
         let config: Self = read_json(path)?;
+        if let Some(variables) = &config.variables {
+            for (name, command) in variables {
+                if !is_variable_name(name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("变量名不合法：{name}"),
+                    ));
+                }
+                check_text(&command.program, &format!("变量 {name} 的程序"))?;
+            }
+        }
         let mut labels = HashSet::new();
         for label in &config.labels {
             check_id(&mut labels, &label.id)?;
@@ -105,7 +163,7 @@ impl Config {
                 check_text(&task.program, "任务程序")?;
                 if task.fit_work_area
                     && (!task.program.eq_ignore_ascii_case("mstsc.exe")
-                        || task.remote_desktop_address().is_none())
+                        || Task::remote_desktop_address(&task.args).is_none())
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

@@ -1,10 +1,20 @@
 {
+  "variables": {
+    "today": {
+      "program": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-Command", "Get-Date -Format yyyy-MM-dd"]
+    },
+    "yesterday": {
+      "program": "powershell.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-Command", "(Get-Date).AddDays(-1).ToString('yyyy-MM-dd')"]
+    }
+  },
   "labels": [
     {
       "id": "remote-desktop",
       "title": "连接远程电脑",
       "tasks": [
-        { "id": "connect", "title": "连接", "program": "mstsc.exe", "args": ["/v:localhost:53389"], "fit_work_area": true }
+        { "id": "connect", "title": "连接", "program": "mstsc.exe", "args": ["/v:localhost:53389"], "fit_work_area": true, "complete_on": "start" }
       ]
     },
     {
@@ -13,7 +23,7 @@
       "description": "先看今日安排，再开始处理。",
       "status": "pending",
       "tasks": [
-        { "id": "check", "title": "检查任务环境", "program": "cmd.exe", "args": ["/d", "/c", "echo", "White Fox is ready."] },
+        { "id": "check", "title": "检查任务环境", "program": "cmd.exe", "args": ["/d", "/c", "echo", "White Fox is ready."], "update_status": true, "complete_on": "exit" },
         { "id": "clock", "title": "查看当前时间", "program": "cmd.exe", "args": ["/d", "/c", "time", "/t"] }
       ]
     },

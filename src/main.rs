@@ -198,7 +198,8 @@ impl App {
             .set_description(label.description.as_str().into());
         self.panel
             .set_status_index(Status::ALL.iter().position(|item| *item == status).unwrap() as i32);
-        self.panel.set_running(self.running(&label.id));
+        self.panel
+            .set_status_update_running(self.status_update_running(&label.id));
         let rows = label
             .tasks
             .iter()
@@ -213,28 +214,19 @@ impl App {
                     Some(TaskState::Finished(_)) => (false, true, "失败", Status::Failed.color()),
                     None => (false, false, "", slint::Color::from_rgb_u8(80, 70, 48)),
                 };
-                let mut hint = task.program.clone();
-                for arg in &task.args {
-                    hint.push(' ');
-                    hint.push_str(&format!("{arg:?}"));
-                }
                 let mut title = task.title.clone();
-                if task.fit_work_area {
-                    if let Ok(area) = desktop::work_area() {
-                        let width = area.right - area.left;
-                        let height = area.bottom - area.top;
-                        title = format!("{width} × {height}");
-                    }
-                    if let Some(address) = task.remote_desktop_address() {
-                        hint = format!("{address} · 使用 Windows 保存的凭据");
-                    }
+                if task.fit_work_area
+                    && let Ok(area) = desktop::work_area()
+                {
+                    let width = area.right - area.left;
+                    let height = area.bottom - area.top;
+                    title = format!("{width} × {height}");
                 }
                 TaskRow {
                     title: title.into(),
                     state: status.into(),
                     tone,
                     running,
-                    hint: hint.into(),
                     has_result,
                 }
             })
@@ -250,14 +242,14 @@ impl App {
         self.panel.set_output(output.unwrap_or_default().into());
     }
 
-    fn running(&self, label_id: &str) -> bool {
-        self.results
-            .iter()
-            .any(|((id, _), (_, state))| id == label_id && matches!(state, TaskState::Running))
+    fn status_update_running(&self, label_id: &str) -> bool {
+        self.results.iter().any(|((id, _), (task, state))| {
+            id == label_id && task.update_status && matches!(state, TaskState::Running)
+        })
     }
 
     fn status(&self, label_id: &str, initial: Status) -> Status {
-        if self.running(label_id) {
+        if self.status_update_running(label_id) {
             Status::Working
         } else {
             self.prefs
@@ -302,36 +294,37 @@ impl App {
             self.refresh();
         }
         let directory = self.directory.clone();
+        let variables = self.config.variables.clone();
         std::thread::spawn(move || {
-            let outcome = tasks::execute(&task, &directory);
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.finish_task(key, task, outcome))
+            tasks::execute(&task, variables.as_ref(), &directory, |outcome| {
+                let task = task.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    with_app(|app| app.finish_task(key, task, outcome))
+                });
             });
         });
     }
 
     fn finish_task(&mut self, key: TaskKey, task: Task, outcome: tasks::ResultView) {
-        let (label_id, _) = &key;
-        let valid = self
-            .config
-            .labels
-            .iter()
-            .any(|label| &label.id == label_id && label.tasks.contains(&task));
-        if valid {
+        let label_id = key.0.clone();
+        if let Some(preset) = self.config.matching_task(&label_id, &task) {
+            let update_status = preset.update_status;
             self.results
-                .insert(key.clone(), (task, TaskState::Finished(outcome)));
-            let failure = self.results.iter().any(|((id, _), (_, state))| {
-                id == label_id && matches!(state, TaskState::Finished(result) if !result.ok)
-            });
-            self.prefs.statuses.insert(
-                label_id.clone(),
-                if failure {
+                .insert(key, (preset.clone(), TaskState::Finished(outcome)));
+            if update_status {
+                let failure = self.results.iter().any(|((id, _), (task, state))| {
+                    id == &label_id
+                        && task.update_status
+                        && matches!(state, TaskState::Finished(result) if !result.ok)
+                });
+                let status = if failure {
                     Status::Failed
                 } else {
                     Status::Done
-                },
-            );
-            self.save_preferences();
+                };
+                self.prefs.statuses.insert(label_id, status);
+                self.save_preferences();
+            }
         } else {
             self.results.remove(&key);
         }
@@ -342,11 +335,12 @@ impl App {
         match Config::load(&self.directory.join("labels.json")) {
             Ok(config) => {
                 self.results.retain(|(id, _), (task, state)| {
-                    matches!(state, TaskState::Running)
-                        || config
-                            .labels
-                            .iter()
-                            .any(|label| &label.id == id && label.tasks.contains(task))
+                    let running = matches!(state, TaskState::Running);
+                    let preset = config.matching_task(id, task);
+                    // A completed run only counts if its outcome was tracked at completion.
+                    task.update_status = preset.is_some_and(|preset| preset.update_status)
+                        && (running || task.update_status);
+                    running || preset.is_some()
                 });
                 self.config = config;
                 self.panel.set_notice("配置已读取".into());
@@ -433,10 +427,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let (config, mut notice) = match Config::load(&path) {
         Ok(config) => (config, String::new()),
-        Err(err) => (
-            Config { labels: Vec::new() },
-            format!("配置读取失败：{err}"),
-        ),
+        Err(err) => (Config::default(), format!("配置读取失败：{err}")),
     };
     let prefs = match config::read_json(&directory.join("preferences.json")) {
         Ok(prefs) => prefs,
@@ -485,7 +476,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_choose_status(|index| {
         with_app(|app| {
             if let Some(id) = app.selected.clone()
-                && !app.running(&id)
+                && !app.status_update_running(&id)
                 && let Some(status) = Status::ALL.get(index as usize)
             {
                 app.prefs.statuses.insert(id, *status);
@@ -550,4 +541,84 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     APP.set(None);
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slint::platform::{
+        Platform, PlatformError, WindowAdapter, set_platform,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    };
+    use std::rc::Rc;
+
+    struct TestPlatform;
+
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn only_configured_task_runs_update_the_label_status() {
+        set_platform(Box::new(TestPlatform)).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = serde_json::json!({
+            "labels": [{
+                "id": "label", "title": "Label", "tasks": [
+                    {"id": "lookup", "title": "Lookup", "program": "cmd.exe"},
+                    {"id": "build", "title": "Build", "program": "cmd.exe", "update_status": true}
+                ]
+            }]
+        });
+        let mut app = App {
+            sidebar: Sidebar::new().unwrap(),
+            panel: Panel::new().unwrap(),
+            directory: directory.path().into(),
+            config: serde_json::from_value(settings.clone()).unwrap(),
+            prefs: Preferences::default(),
+            results: HashMap::new(),
+            selected: Some("label".into()),
+            shown_result: None,
+            panel_anchor: None,
+            panel_open: false,
+            panel_handle: null_mut(),
+            click_away: None,
+            bar: None,
+            engine: Engine::new(),
+        };
+
+        let (lookup_key, lookup) = app.task(0).unwrap();
+        let (build_key, build) = app.task(1).unwrap();
+        let result = |ok| tasks::ResultView {
+            ok,
+            text: "output".into(),
+        };
+        app.results
+            .insert(lookup_key.clone(), (lookup.clone(), TaskState::Running));
+        assert!(!app.status_update_running("label"));
+        app.finish_task(lookup_key, lookup, result(false));
+        assert!(!app.prefs.statuses.contains_key("label"));
+
+        app.results
+            .insert(build_key.clone(), (build.clone(), TaskState::Running));
+        assert!(app.status("label", Status::Pending) == Status::Working);
+        app.finish_task(build_key.clone(), build.clone(), result(true));
+        assert!(app.status("label", Status::Pending) == Status::Done);
+        app.finish_task(build_key.clone(), build.clone(), result(false));
+        assert!(app.status("label", Status::Pending) == Status::Failed);
+
+        // A new configuration takes effect even for a command that is still running.
+        app.results
+            .insert(build_key.clone(), (build.clone(), TaskState::Running));
+        app.shown_result = Some(build_key.clone());
+        settings["labels"][0]["tasks"][1]["update_status"] = false.into();
+        fs::write(app.directory.join("labels.json"), settings.to_string()).unwrap();
+        app.reload();
+        assert!(!app.status_update_running("label"));
+        app.finish_task(build_key, build, result(true));
+        assert!(app.status("label", Status::Pending) == Status::Failed);
+        assert_eq!(app.panel.get_output(), "output");
+    }
 }
