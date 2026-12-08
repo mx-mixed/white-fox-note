@@ -76,6 +76,58 @@ pub struct Label {
     pub status: Status,
     #[serde(default)]
     pub tasks: Vec<Task>,
+    pub complete_when: Option<CompletionRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CompletionRule {
+    All {},
+    Selected { tasks: Vec<String> },
+}
+
+impl Label {
+    fn requires(&self, id: &str) -> bool {
+        match &self.complete_when {
+            Some(CompletionRule::All {}) => true,
+            Some(CompletionRule::Selected { tasks }) => tasks.iter().any(|task| task == id),
+            None => false,
+        }
+    }
+
+    pub fn required_tasks(&self) -> impl Iterator<Item = &Task> {
+        self.tasks.iter().filter(|task| self.requires(&task.id))
+    }
+
+    fn validate_completion_rule(&self, task_ids: &HashSet<&str>) -> io::Result<()> {
+        let invalid = |reason| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("标签 {} 的 complete_when：{reason}", self.id),
+            )
+        };
+        match &self.complete_when {
+            Some(CompletionRule::All {}) if task_ids.is_empty() => {
+                Err(invalid("标签至少需要一个任务".to_owned()))
+            }
+            Some(CompletionRule::Selected { tasks }) => {
+                if tasks.is_empty() {
+                    return Err(invalid("tasks 至少需要一个任务 ID".to_owned()));
+                }
+                let mut seen = HashSet::new();
+                for id in tasks {
+                    if !task_ids.contains(id.as_str()) {
+                        return Err(invalid(format!("找不到任务 ID {id}")));
+                    }
+                    if !seen.insert(id) {
+                        return Err(invalid(format!("重复的任务 ID {id}")));
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -122,7 +174,7 @@ impl Default for AlarmOptions {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompleteOn {
     Start,
@@ -140,6 +192,24 @@ impl Task {
             && self.plugin.is_some() == other.plugin.is_some()
     }
 
+    fn completion_key(&self) -> String {
+        // Persist the fingerprint, since arguments may contain secrets.
+        let input = serde_json::to_vec(&(
+            &self.program,
+            &self.args,
+            &self.cwd,
+            self.fit_work_area,
+            self.plugin.is_some(),
+            self.complete_on,
+        ))
+        .expect("task configuration came from JSON");
+        ring::digest::digest(&ring::digest::SHA256, &input)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     pub fn remote_desktop_address(args: &[String]) -> Option<&str> {
         let [address_arg] = args else {
             return None;
@@ -155,13 +225,84 @@ impl Task {
 pub struct Preferences {
     pub auto_hide: bool,
     pub statuses: HashMap<String, Status>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    task_completions: HashMap<String, HashMap<String, String>>,
+}
+
+impl Preferences {
+    pub fn task_completed(&self, label: &Label, task: &Task) -> bool {
+        label.requires(&task.id)
+            && self
+                .task_completions
+                .get(&label.id)
+                .and_then(|tasks| tasks.get(&task.id))
+                .is_some_and(|key| key == &task.completion_key())
+    }
+
+    pub fn completion_met(&self, label: &Label) -> bool {
+        let mut required = label.required_tasks().peekable();
+        required.peek().is_some() && required.all(|task| self.task_completed(label, task))
+    }
+
+    pub fn record_completion(&mut self, label: &Label, task: &Task, complete: bool) -> bool {
+        let Some(required) = label.required_tasks().find(|required| {
+            required.same_invocation(task) && required.complete_on == task.complete_on
+        }) else {
+            return false;
+        };
+        if !complete {
+            let Some(completed) = self.task_completions.get_mut(&label.id) else {
+                return false;
+            };
+            let changed = completed.remove(&task.id).is_some();
+            if completed.is_empty() {
+                self.task_completions.remove(&label.id);
+            }
+            return changed;
+        }
+        if self.task_completed(label, required) {
+            return false;
+        }
+        self.task_completions
+            .entry(label.id.clone())
+            .or_default()
+            .insert(task.id.clone(), required.completion_key());
+        true
+    }
+
+    pub fn mark_label_complete(&mut self, label: &Label) {
+        if self.completion_met(label) {
+            self.statuses.insert(label.id.clone(), Status::Done);
+        }
+    }
+
+    pub fn prune_completions(&mut self, config: &Config) -> bool {
+        let mut changed = false;
+        self.task_completions.retain(|label_id, completed| {
+            let Some(label) = config.label(label_id) else {
+                changed = true;
+                return false;
+            };
+            let size = completed.len();
+            completed.retain(|id, key| {
+                label
+                    .required_tasks()
+                    .any(|task| task.id == *id && task.completion_key() == *key)
+            });
+            changed |= completed.len() != size;
+            !completed.is_empty()
+        });
+        changed
+    }
 }
 
 impl Config {
+    pub fn label(&self, id: &str) -> Option<&Label> {
+        self.labels.iter().find(|label| label.id == id)
+    }
+
     pub fn matching_task(&self, label_id: &str, task: &Task) -> Option<&Task> {
-        self.labels
-            .iter()
-            .find(|label| label.id == label_id)?
+        self.label(label_id)?
             .tasks
             .iter()
             .find(|preset| preset.same_invocation(task))
@@ -205,6 +346,7 @@ impl Config {
                     ));
                 }
             }
+            label.validate_completion_rule(&tasks)?;
         }
         Ok(config)
     }
@@ -245,4 +387,55 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completion_conditions_require_real_unique_tasks_in_the_same_label() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("labels.json");
+        let mut settings = json!({"labels":[
+            {"id":"build","title":"Build","tasks":[{"id":"check","title":"Check","program":"cmd.exe"}]},
+            {"id":"other","title":"Other","tasks":[{"id":"extra","title":"Extra","program":"cmd.exe"}]}
+        ]});
+        for (rule, expected) in [
+            (json!({"mode":"all","tasks":["check"]}), "unknown field"),
+            (json!({"mode":"selected","tasks":[]}), "至少需要一个任务 ID"),
+            (
+                json!({"mode":"selected","tasks":["extra"]}),
+                "找不到任务 ID extra",
+            ),
+            (
+                json!({"mode":"selected","tasks":["check","check"]}),
+                "重复的任务 ID check",
+            ),
+        ] {
+            settings["labels"][0]["complete_when"] = rule;
+            fs::write(&path, settings.to_string()).unwrap();
+            assert!(
+                Config::load(&path)
+                    .err()
+                    .is_some_and(|err| err.to_string().contains(expected))
+            );
+        }
+        settings["labels"][0]["complete_when"] = json!({"mode":"all"});
+        fs::write(&path, settings.to_string()).unwrap();
+        assert_eq!(
+            Config::load(&path).unwrap().labels[0]
+                .required_tasks()
+                .count(),
+            1
+        );
+        settings["labels"][0]["tasks"] = json!([]);
+        fs::write(&path, settings.to_string()).unwrap();
+        assert!(
+            Config::load(&path)
+                .err()
+                .is_some_and(|err| err.to_string().contains("标签至少需要一个任务"))
+        );
+    }
 }

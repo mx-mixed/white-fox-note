@@ -13,7 +13,7 @@ use engine::Engine;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs, io,
     path::PathBuf,
     process::Command,
@@ -136,20 +136,32 @@ impl App {
         let mut changed = false;
         let mut flags = (false, false);
         let mut status_changes = HashMap::new();
+        let mut completion_changes = HashSet::new();
         for ((label_id, _), run) in &mut self.plugins {
             let previous = run.state;
             let was_running = run.running();
             changed |= run.poll();
-            if run.task.update_status && (previous != run.state || was_running && !run.running()) {
-                let priority = |state| match state {
-                    Status::Failed => 3,
-                    Status::Working => 2,
-                    Status::Pending => 1,
-                    Status::Done => 0,
-                };
-                let status = status_changes.entry(label_id.clone()).or_insert(run.state);
-                if priority(run.state) > priority(*status) {
-                    *status = run.state;
+            if previous != run.state || was_running && !run.running() {
+                if let Some(label) = self.config.label(label_id)
+                    && label.complete_when.is_some()
+                {
+                    if self
+                        .prefs
+                        .record_completion(label, &run.task, run.state == Status::Done)
+                    {
+                        completion_changes.insert(label_id);
+                    }
+                } else if run.task.update_status {
+                    let priority = |state| match state {
+                        Status::Failed => 3,
+                        Status::Working => 2,
+                        Status::Pending => 1,
+                        Status::Done => 0,
+                    };
+                    let status = status_changes.entry(label_id.clone()).or_insert(run.state);
+                    if priority(run.state) > priority(*status) {
+                        *status = run.state;
+                    }
                 }
             }
             if let (Some(alarm), Some(options)) = (&run.alarm, &run.task.plugin) {
@@ -159,7 +171,12 @@ impl App {
                         < Duration::from_millis(options.alarm.sound_duration_ms.into());
             }
         }
-        if !status_changes.is_empty() {
+        if !completion_changes.is_empty() || !status_changes.is_empty() {
+            for id in completion_changes {
+                if let Some(label) = self.config.label(id) {
+                    self.prefs.mark_label_complete(label);
+                }
+            }
             for (id, state) in status_changes {
                 self.prefs.statuses.insert(id, state);
             }
@@ -320,6 +337,9 @@ impl App {
                         (false, true, "完成", Status::Done.color())
                     }
                     Some(TaskState::Finished(_)) => (false, true, "失败", Status::Failed.color()),
+                    None if self.prefs.task_completed(label, task) => {
+                        (false, false, "完成", Status::Done.color())
+                    }
                     None => (false, false, "", slint::Color::from_rgb_u8(80, 70, 48)),
                 };
                 let mut title = task.title.clone();
@@ -355,6 +375,13 @@ impl App {
     }
 
     fn status_update_running(&self, label_id: &str) -> bool {
+        if self
+            .config
+            .label(label_id)
+            .is_some_and(|label| label.complete_when.is_some())
+        {
+            return false;
+        }
         self.results.iter().any(|((id, _), (task, state))| {
             id == label_id && task.update_status && matches!(state, TaskState::Running)
         }) || self.plugins.iter().any(|((id, _), run)| {
@@ -390,7 +417,7 @@ impl App {
 
     fn task(&self, index: i32) -> Option<(TaskKey, Task)> {
         let id = self.selected.as_ref()?;
-        let label = self.config.labels.iter().find(|label| &label.id == id)?;
+        let label = self.config.label(id)?;
         let task = label.tasks.get(index as usize)?.clone();
         Some(((id.clone(), task.id.clone()), task))
     }
@@ -402,15 +429,21 @@ impl App {
         if matches!(self.results.get(&key), Some((_, TaskState::Running))) {
             return;
         }
+        if self.plugins.get(&key).is_some_and(plugin::Run::running) {
+            return;
+        }
+        if let Some(label) = self.config.label(&key.0)
+            && self.prefs.record_completion(label, &task, false)
+        {
+            self.save_preferences();
+        }
         if task.plugin.is_some() {
-            if self.plugins.get(&key).is_none_or(|run| !run.running()) {
-                self.shown_result = Some(key.clone());
-                self.plugins.insert(
-                    key,
-                    plugin::Run::start(task, self.config.variables.clone(), self.directory.clone()),
-                );
-                self.refresh();
-            }
+            self.shown_result = Some(key.clone());
+            self.plugins.insert(
+                key,
+                plugin::Run::start(task, self.config.variables.clone(), self.directory.clone()),
+            );
+            self.refresh();
             return;
         }
         self.results
@@ -461,9 +494,17 @@ impl App {
         let label_id = key.0.clone();
         if let Some(preset) = self.config.matching_task(&label_id, &task) {
             let update_status = preset.update_status;
+            let ok = outcome.ok;
             self.results
                 .insert(key, (preset.clone(), TaskState::Finished(outcome)));
-            if update_status {
+            if let Some(label) = self.config.label(&label_id)
+                && label.complete_when.is_some()
+            {
+                if self.prefs.record_completion(label, &task, ok) {
+                    self.prefs.mark_label_complete(label);
+                    self.save_preferences();
+                }
+            } else if update_status {
                 let failure = self.results.iter().any(|((id, _), (task, state))| {
                     id == &label_id
                         && task.update_status
@@ -496,12 +537,29 @@ impl App {
                 });
                 self.plugins.retain(|(id, _), run| {
                     if let Some(preset) = config.matching_task(id, &run.task) {
+                        let complete_on = run.task.complete_on;
                         run.task = preset.clone();
+                        run.task.complete_on = complete_on;
                         true
                     } else {
                         false
                     }
                 });
+                let mut prefs_changed = self.prefs.prune_completions(&config);
+                for label in &config.labels {
+                    if self.prefs.completion_met(label)
+                        && !self
+                            .config
+                            .label(&label.id)
+                            .is_some_and(|previous| self.prefs.completion_met(previous))
+                    {
+                        self.prefs.statuses.insert(label.id.clone(), Status::Done);
+                        prefs_changed = true;
+                    }
+                }
+                if prefs_changed {
+                    self.save_preferences();
+                }
                 self.config = config;
                 self.panel.set_notice("配置已读取".into());
                 self.refresh();
@@ -728,23 +786,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_configured_task_runs_update_the_label_status() {
+    fn test_app(directory: &std::path::Path, settings: serde_json::Value) -> App {
         set_platform(Box::new(TestPlatform)).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let mut settings = serde_json::json!({
-            "labels": [{
-                "id": "label", "title": "Label", "tasks": [
-                    {"id": "lookup", "title": "Lookup", "program": "cmd.exe"},
-                    {"id": "build", "title": "Build", "program": "cmd.exe", "update_status": true}
-                ]
-            }]
-        });
-        let mut app = App {
+        App {
             sidebar: Sidebar::new().unwrap(),
             panel: Panel::new().unwrap(),
-            directory: directory.path().into(),
-            config: serde_json::from_value(settings.clone()).unwrap(),
+            directory: directory.into(),
+            config: serde_json::from_value(settings).unwrap(),
             prefs: Preferences::default(),
             results: HashMap::new(),
             plugins: HashMap::new(),
@@ -758,7 +806,21 @@ mod tests {
             click_away: None,
             bar: None,
             engine: Engine::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn only_configured_task_runs_update_the_label_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = serde_json::json!({
+            "labels": [{
+                "id": "label", "title": "Label", "tasks": [
+                    {"id": "lookup", "title": "Lookup", "program": "cmd.exe"},
+                    {"id": "build", "title": "Build", "program": "cmd.exe", "update_status": true}
+                ]
+            }]
+        });
+        let mut app = test_app(directory.path(), settings.clone());
 
         let (lookup_key, lookup) = app.task(0).unwrap();
         let (build_key, build) = app.task(1).unwrap();
@@ -791,5 +853,91 @@ mod tests {
         app.finish_task(build_key, build, result(true));
         assert!(app.status("label", Status::Pending) == Status::Failed);
         assert_eq!(app.panel.get_output(), "output");
+    }
+
+    #[test]
+    fn all_tasks_must_succeed_using_the_current_task_configurations() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = serde_json::json!({
+            "labels": [{
+                "id": "label", "title": "Build", "complete_when": {"mode":"all"},
+                "tasks": [
+                    {"id":"check","title":"Check","program":"cmd.exe","update_status":true},
+                    {"id":"pack","title":"Pack","program":"cmd.exe","complete_on":"start"}
+                ]
+            }]
+        });
+        let mut app = test_app(directory.path(), settings.clone());
+        let (check_key, check) = app.task(0).unwrap();
+        let (pack_key, pack) = app.task(1).unwrap();
+        let result = |ok| tasks::ResultView {
+            ok,
+            text: String::new(),
+        };
+        app.results
+            .insert(check_key.clone(), (check.clone(), TaskState::Running));
+        assert!(app.status("label", Status::Pending) == Status::Pending);
+        app.finish_task(check_key.clone(), check, result(true));
+        app.finish_task(pack_key.clone(), pack.clone(), result(false));
+        assert!(app.status("label", Status::Pending) == Status::Pending);
+
+        app.results.clear();
+        app.prefs = config::read_json(&app.directory.join("preferences.json")).unwrap();
+        app.refresh();
+        assert_eq!(app.panel.get_tasks().row_data(0).unwrap().state, "完成");
+        assert_eq!(app.panel.get_tasks().row_data(1).unwrap().state, "");
+
+        settings["labels"][0]["tasks"][0]["args"] = serde_json::json!(["/d", "/c", "ver"]);
+        fs::write(app.directory.join("labels.json"), settings.to_string()).unwrap();
+        app.reload();
+        let (_, check) = app.task(0).unwrap();
+        app.finish_task(pack_key, pack, result(true));
+        assert!(app.status("label", Status::Pending) == Status::Pending);
+        app.finish_task(check_key, check, result(true));
+        assert!(app.status("label", Status::Pending) == Status::Done);
+    }
+
+    #[test]
+    fn selected_tasks_include_plugin_results_and_ignore_other_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = serde_json::json!({
+            "labels": [{
+                "id":"label","title":"Build","complete_when":{"mode":"selected","tasks":["check","notify"]},
+                "tasks": [
+                    {"id":"check","title":"Check","program":"cmd.exe"},
+                    {"id":"optional","title":"Optional","program":"cmd.exe","update_status":true},
+                    {"id":"notify","title":"Notify","program":"powershell.exe","plugin":{},"args":[
+                        "-NoProfile","-NonInteractive","-Command",
+                        "[Console]::WriteLine('{\"jsonrpc\":\"2.0\",\"method\":\"task.state\",\"params\":{\"state\":\"done\"}}')"
+                    ]}
+                ]
+            }]
+        });
+        let mut app = test_app(directory.path(), settings);
+        let finish = |app: &mut App, index, ok| {
+            let (key, task) = app.task(index).unwrap();
+            app.finish_task(
+                key,
+                task,
+                tasks::ResultView {
+                    ok,
+                    text: String::new(),
+                },
+            );
+        };
+        finish(&mut app, 1, false);
+        finish(&mut app, 0, true);
+        assert!(app.status("label", Status::Pending) == Status::Pending);
+        app.run_task(2);
+        let timeout = Instant::now() + Duration::from_secs(10);
+        while app.status("label", Status::Pending) != Status::Done {
+            app.tick_plugins();
+            assert!(
+                Instant::now() < timeout,
+                "plugin did not complete the label"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.prefs.completion_met(app.config.label("label").unwrap()));
     }
 }
