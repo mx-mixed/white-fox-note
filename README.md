@@ -42,6 +42,10 @@ Windows 10 / 11 x64 桌面侧栏。界面使用 Rust 和 Slint，右侧保留为
 
 自动隐藏设置和已处理的标签状态保存在同目录下的 `preferences.json`。保留标签的 `id` 可在改名或调整顺序后沿用状态。启动参数 `--data-dir <路径>` 可指定配置目录。
 
+### stdio 报警插件
+
+在任务中加入 `"plugin": {}` 即可启用 JSON-RPC 2.0。插件可以更新当前任务的状态、发起或解除报警，并提供报警按钮。标签跟随、屏幕红色泛光和报警音在白狐的任务配置里设置。配置、消息格式和可运行示例见 [stdio 插件文档](docs/stdio-plugins.md)。
+
 ## DisplayWeave
 
 侧栏使用 Windows AppBar 为普通最大化窗口预留工作区。内置的 [DisplayWeave 分区引擎](https://github.com/alexchaoss/DisplayWeave/blob/5290ade2e12b3e74db9789a24c6329c95a6b737b/docs/engine.md) 在独立后台进程中使用同一工作区，从外部调整支持的无边框全屏窗口。硬件独占全屏由游戏和显卡控制。上游授权见 [DisplayWeave-LICENSE.txt](engine/DisplayWeave-LICENSE.txt)。

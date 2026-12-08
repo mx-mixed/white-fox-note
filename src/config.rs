@@ -93,6 +93,33 @@ pub struct Task {
     pub update_status: bool,
     #[serde(default)]
     pub complete_on: CompleteOn,
+    pub plugin: Option<PluginOptions>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PluginOptions {
+    pub alarm: AlarmOptions,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlarmOptions {
+    pub follow_label: bool,
+    pub screen_glow: bool,
+    pub sound: bool,
+    pub sound_duration_ms: u32,
+}
+
+impl Default for AlarmOptions {
+    fn default() -> Self {
+        Self {
+            follow_label: true,
+            screen_glow: false,
+            sound: false,
+            sound_duration_ms: 3000,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -110,6 +137,7 @@ impl Task {
             && self.args == other.args
             && self.cwd == other.cwd
             && self.fit_work_area == other.fit_work_area
+            && self.plugin.is_some() == other.plugin.is_some()
     }
 
     pub fn remote_desktop_address(args: &[String]) -> Option<&str> {
@@ -161,6 +189,12 @@ impl Config {
                 check_id(&mut tasks, &task.id)?;
                 check_text(&task.title, "任务标题")?;
                 check_text(&task.program, "任务程序")?;
+                if task.plugin.is_some() && task.fit_work_area {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stdio 插件任务不能使用 fit_work_area",
+                    ));
+                }
                 if task.fit_work_area
                     && (!task.program.eq_ignore_ascii_case("mstsc.exe")
                         || Task::remote_desktop_address(&task.args).is_none())

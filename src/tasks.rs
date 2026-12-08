@@ -55,7 +55,7 @@ pub fn execute(
 }
 
 fn command(program: &str, cwd: Option<&Path>, config_dir: &Path) -> Command {
-    let cwd = cwd.map_or_else(|| config_dir.to_owned(), |dir| config_dir.join(dir));
+    let cwd = working_directory(cwd, config_dir);
     let configured = Path::new(program);
     let program = if configured.is_relative() && configured.components().count() > 1 {
         cwd.join(configured)
@@ -70,21 +70,40 @@ fn command(program: &str, cwd: Option<&Path>, config_dir: &Path) -> Command {
     command
 }
 
+pub fn working_directory(cwd: Option<&Path>, config_dir: &Path) -> std::path::PathBuf {
+    cwd.map_or_else(|| config_dir.to_owned(), |dir| config_dir.join(dir))
+}
+
+pub fn plugin_command(
+    task: &Task,
+    variables: Option<&HashMap<String, CommandVariable>>,
+    config_dir: &Path,
+) -> io::Result<Command> {
+    let mut command = command(&task.program, task.cwd.as_deref(), config_dir);
+    command.args(resolved_args(task, variables, config_dir)?.as_ref());
+    Ok(command)
+}
+
+fn resolved_args<'a>(
+    task: &'a Task,
+    variables: Option<&HashMap<String, CommandVariable>>,
+    config_dir: &Path,
+) -> io::Result<std::borrow::Cow<'a, [String]>> {
+    match variables {
+        Some(variables) => Ok(expand_args(&task.args, variables, config_dir)?.into()),
+        None => Ok(task.args.as_slice().into()),
+    }
+}
+
 fn launch(
     task: &Task,
     variables: Option<&HashMap<String, CommandVariable>>,
     config_dir: &Path,
 ) -> io::Result<(Child, Option<tempfile::TempDir>)> {
-    let resolved;
-    let args = if let Some(variables) = variables {
-        resolved = expand_args(&task.args, variables, config_dir)?;
-        &resolved
-    } else {
-        &task.args
-    };
+    let args = resolved_args(task, variables, config_dir)?;
     let mut command = command(&task.program, task.cwd.as_deref(), config_dir);
     let rdp_profile_dir = if task.fit_work_area {
-        let address = Task::remote_desktop_address(args)
+        let address = Task::remote_desktop_address(&args)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少有效的远程桌面地址"))?;
         let bounds = desktop::work_area()?;
         let profile = tempfile::tempdir()?;
@@ -93,7 +112,7 @@ fn launch(
         command.arg(&path);
         Some(profile)
     } else {
-        command.args(args);
+        command.args(args.as_ref());
         None
     };
     let output = if task.complete_on == CompleteOn::Exit {

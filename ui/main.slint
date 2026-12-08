@@ -1,7 +1,12 @@
 import { ScrollView } from "std-widgets.slint";
 
-export struct LabelRow { title: string, status: string, tone: color }
-export struct TaskRow { title: string, state: string, tone: color, running: bool, has-result: bool }
+export struct LabelRow { title: string, status: string, tone: color, alarm: bool }
+export struct AlarmButtonRow { id: string, label: string }
+export struct TaskRow {
+    id: string, title: string, state: string, tone: color, running: bool, has-result: bool,
+    plugin: bool, alarm: bool, alarm-id: string, buttons: [AlarmButtonRow], busy: bool,
+    feedback: string, image: image, has-image: bool
+}
 export struct StatusOption { title: string, tone: color }
 
 component FoxMark inherits Rectangle {
@@ -148,6 +153,7 @@ export component Sidebar inherits Window {
     in property <[LabelRow]> labels;
     in property <int> selected: -1;
     in property <bool> auto-hide;
+    in property <bool> blink;
     private property <string> row-hint;
     private property <string> hint: mode.hovered
         ? (root.auto-hide ? "为左栏预留屏幕空间" : "贴边唤出，离开收起")
@@ -193,15 +199,16 @@ export component Sidebar inherits Window {
                 tap := Tap {
                     width: parent.width - 20px;
                     height: parent.height;
-                    label: row.title + " · " + row.status;
+                    label: row.title + " · " + (row.alarm ? "报警" : row.status);
                     border-radius: 7px;
-                    border-width: tap.focused || root.selected == i ? 1px : 0px;
-                    border-color: #9b7837;
-                    background: tap.hovered || root.selected == i ? #ffdb68 : #ffe38a;
+                    border-width: row.alarm || tap.focused || root.selected == i ? 1px : 0px;
+                    border-color: row.alarm ? #bb2e32 : #9b7837;
+                    background: row.alarm ? (root.blink ? #f18183 : #ffcece)
+                        : (tap.hovered || root.selected == i ? #ffdb68 : #ffe38a);
                     clicked => { root.open-label(i, self.absolute-position.y); }
                     changed hovered => {
-                        if self.hovered { root.row-hint = row.status; }
-                        else if root.row-hint == row.status { root.row-hint = ""; }
+                        if self.hovered { root.row-hint = row.alarm ? "报警" : row.status; }
+                        else { root.row-hint = ""; }
                     }
                     Text {
                         x: 11px;
@@ -223,14 +230,14 @@ export component Sidebar inherits Window {
                         x: 2px; y: 2px;
                         width: 8px; height: parent.height - 4px;
                         border-radius: 3px;
-                        background: row.tone;
+                        background: row.alarm ? (root.blink ? #bf202c : #df7376) : row.tone;
                     }
                     TouchArea {
                         mouse-cursor: pointer;
                         clicked => { root.open-label(i, tap.absolute-position.y); }
                         changed has-hover => {
-                            if self.has-hover { root.row-hint = row.status; }
-                            else if root.row-hint == row.status { root.row-hint = ""; }
+                            if self.has-hover { root.row-hint = row.alarm ? "报警" : row.status; }
+                            else { root.row-hint = ""; }
                         }
                     }
                 }
@@ -271,12 +278,15 @@ component ActionRow inherits Tap {
     in property <string> title;
     in property <string> accessory: "›";
     in property <color> accessory-color: #514d40;
-    label: root.title;
+    in property <bool> alarm;
+    in property <bool> blink;
+    label: root.alarm ? root.title + " · " + root.accessory : root.title;
     height: 42px;
     border-radius: 7px;
     border-width: 1px;
-    border-color: root.focused ? #a17b34 : #ddd8cd;
-    background: root.hovered ? #f8edcc : #fbfaf6;
+    border-color: root.alarm ? #b63138 : (root.focused ? #a17b34 : #ddd8cd);
+    background: root.alarm ? (root.blink ? #f4888a : #ffe0df)
+        : (root.hovered ? #f8edcc : #fbfaf6);
     Text {
         x: 12px;
         width: parent.width - 112px; height: parent.height;
@@ -297,6 +307,24 @@ component ActionRow inherits Tap {
     }
 }
 
+component AlarmButton inherits Tap {
+    height: 30px;
+    min-width: max(60px, button-text.preferred-width + 20px);
+    border-width: 1px;
+    border-radius: 6px;
+    border-color: root.focused ? #93262c : #d8a7a7;
+    background: root.hovered ? #f8cdcb : #fff8f7;
+    button-text := Text {
+        text: root.label;
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        font-size: 12px;
+        color: root.enabled ? #562323 : #886867;
+    }
+}
+
 export component Panel inherits Window {
     title: "白狐标签 · 详情";
     no-frame: true;
@@ -307,6 +335,7 @@ export component Panel inherits Window {
     preferred-height: 454px;
     in property <bool> settings;
     in property <bool> auto-hide;
+    in property <bool> blink;
     in property <string> heading;
     in property <string> description;
     in property <int> status-index;
@@ -320,6 +349,8 @@ export component Panel inherits Window {
     callback dismiss();
     callback choose-status(int);
     callback run-task(int);
+    callback alarm-click(string, string, string);
+    callback dismiss-image(string, string);
     callback show-result(int);
     callback toggle-mode();
     callback edit-config();
@@ -352,7 +383,8 @@ export component Panel inherits Window {
         x: 10px; y: 74px;
         width: parent.width - 20px; height: max(0px, parent.height - 84px);
         content-width: self.width;
-        VerticalLayout {
+        content-height: max(self.visible-height, panel-content.preferred-height);
+        panel-content := VerticalLayout {
             alignment: start;
             padding: 6px;
             padding-right: 11px;
@@ -390,18 +422,63 @@ export component Panel inherits Window {
                     clicked => { root.choose-status(index); }
                 }
             }
-            for task[i] in root.tasks: HorizontalLayout {
+            for task[i] in root.tasks: VerticalLayout {
                 spacing: 5px;
-                ActionRow {
-                    title: task.title;
-                    accessory: task.running ? "运行中" : (task.state == "" ? "运行" : task.state + " · 重跑");
-                    accessory-color: task.tone;
-                    enabled: !task.running;
-                    clicked => { root.run-task(i); }
+                HorizontalLayout {
+                    spacing: 5px;
+                    ActionRow {
+                        title: task.title;
+                        alarm: task.alarm;
+                        blink: root.blink;
+                        accessory: task.alarm ? "报警 · " + task.state
+                            : (task.running ? (task.plugin ? task.state : "运行中")
+                                : (task.state == "" ? "运行" : task.state + " · 重跑"));
+                        accessory-color: task.alarm ? #6e1a20 : task.tone;
+                        enabled: !task.running;
+                        clicked => { root.run-task(i); }
+                    }
+                    if task.has-result: IconButton {
+                        icon: "≡"; label: "查看运行结果";
+                        clicked => { root.show-result(i); }
+                    }
                 }
-                if task.has-result: IconButton {
-                    icon: "≡"; label: "查看运行结果";
-                    clicked => { root.show-result(i); }
+                if task.buttons.length > 0: button-scroll := ScrollView {
+                    height: 30px + (button-list.preferred-width > self.width ? 13px : 0px);
+                    content-height: 30px;
+                    content-width: max(self.width, button-list.preferred-width);
+                    button-list := HorizontalLayout {
+                        width: button-scroll.content-width;
+                        height: 30px;
+                        alignment: start;
+                        spacing: 6px;
+                        for button in task.buttons: AlarmButton {
+                            label: button.label;
+                            enabled: !task.busy;
+                            clicked => { root.alarm-click(task.id, task.alarm-id, button.id); }
+                        }
+                    }
+                }
+                if task.has-image: Rectangle {
+                    height: 182px;
+                    border-radius: 6px;
+                    background: #dedbd4;
+                    Image {
+                        x: 5px; y: 5px; width: parent.width - 10px; height: parent.height - 10px;
+                        source: task.image;
+                        image-fit: contain;
+                    }
+                    IconButton {
+                        x: parent.width - 38px; y: 4px;
+                        icon: "×"; label: "关闭图片";
+                        background: self.hovered ? #fff8f7 : #fff8f7dd;
+                        clicked => { root.dismiss-image(task.id, task.alarm-id); }
+                    }
+                }
+                if task.feedback != "": Text {
+                    text: task.feedback;
+                    wrap: word-wrap;
+                    font-size: 12px;
+                    color: #6e1a20;
                 }
             }
             if !root.settings && root.tasks.length == 0: Text {

@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 
+mod alarm;
 mod config;
 mod desktop;
 mod engine;
+mod plugin;
 mod tasks;
 
 use config::{Config, Preferences, Status, Task};
@@ -10,8 +12,13 @@ use desktop::{Bar, ClickAway};
 use engine::Engine;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::{
-    cell::RefCell, collections::HashMap, env, fs, io, path::PathBuf, process::Command,
-    ptr::null_mut, time::Duration,
+    cell::RefCell,
+    collections::HashMap,
+    env, fs, io,
+    path::PathBuf,
+    process::Command,
+    ptr::null_mut,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
@@ -34,6 +41,9 @@ struct App {
     config: Config,
     prefs: Preferences,
     results: HashMap<TaskKey, (Task, TaskState)>,
+    plugins: HashMap<TaskKey, plugin::Run>,
+    effects: alarm::Effects,
+    clock: Instant,
     selected: Option<String>,
     shown_result: Option<TaskKey>,
     panel_anchor: Option<f32>,
@@ -57,6 +67,7 @@ impl App {
 
     fn tick(&mut self) {
         self.dismiss_outside_click();
+        self.tick_plugins();
         let panel_height = if self.panel.get_settings() {
             358
         } else {
@@ -73,6 +84,17 @@ impl App {
             146 + description_height
                 + output_height
                 + 51 * self.panel.get_tasks().row_count().clamp(1, 5) as i32
+                + self
+                    .panel
+                    .get_tasks()
+                    .iter()
+                    .map(|task| {
+                        i32::from(task.buttons.row_count() > 0) * 42
+                            + i32::from(task.has_image) * 190
+                            + i32::from(!task.feedback.is_empty()) * 24
+                    })
+                    .sum::<i32>()
+                    .min(300)
         };
         if self.bar.is_none() {
             self.bar = desktop::hwnd(self.sidebar.window()).map(Bar::new);
@@ -106,6 +128,49 @@ impl App {
         );
         if hidden && self.panel_open {
             self.close_panel();
+        }
+    }
+
+    fn tick_plugins(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        let mut flags = (false, false);
+        let mut status_changes = HashMap::new();
+        for ((label_id, _), run) in &mut self.plugins {
+            let previous = run.state;
+            let was_running = run.running();
+            changed |= run.poll();
+            if run.task.update_status && (previous != run.state || was_running && !run.running()) {
+                let priority = |state| match state {
+                    Status::Failed => 3,
+                    Status::Working => 2,
+                    Status::Pending => 1,
+                    Status::Done => 0,
+                };
+                let status = status_changes.entry(label_id.clone()).or_insert(run.state);
+                if priority(run.state) > priority(*status) {
+                    *status = run.state;
+                }
+            }
+            if let (Some(alarm), Some(options)) = (&run.alarm, &run.task.plugin) {
+                flags.0 |= options.alarm.screen_glow;
+                flags.1 |= options.alarm.sound
+                    && now.saturating_duration_since(alarm.raised_at)
+                        < Duration::from_millis(options.alarm.sound_duration_ms.into());
+            }
+        }
+        if !status_changes.is_empty() {
+            for (id, state) in status_changes {
+                self.prefs.statuses.insert(id, state);
+            }
+            self.save_preferences();
+        }
+        let blink = self.clock.elapsed().as_millis() % 900 < 450;
+        self.sidebar.set_blink(blink);
+        self.panel.set_blink(blink);
+        self.effects.update(flags.0, flags.1);
+        if changed {
+            self.refresh();
         }
     }
 
@@ -173,6 +238,15 @@ impl App {
                     title: label.title.as_str().into(),
                     status: status.name().into(),
                     tone: status.color(),
+                    alarm: self.plugins.iter().any(|((id, _), run)| {
+                        id == &label.id
+                            && run.alarm.is_some()
+                            && run
+                                .task
+                                .plugin
+                                .as_ref()
+                                .is_some_and(|options| options.alarm.follow_label)
+                    }),
                 }
             })
             .collect::<Vec<_>>();
@@ -205,6 +279,40 @@ impl App {
             .iter()
             .map(|task| {
                 let key = (label.id.clone(), task.id.clone());
+                if let Some(run) = self.plugins.get(&key) {
+                    let mut row = TaskRow {
+                        id: task.id.as_str().into(),
+                        title: task.title.as_str().into(),
+                        state: run.state.name().into(),
+                        tone: run.state.color(),
+                        running: run.running(),
+                        plugin: true,
+                        has_result: run.error.is_some(),
+                        ..Default::default()
+                    };
+                    if let Some(alarm) = &run.alarm {
+                        row.alarm = true;
+                        row.alarm_id = alarm.data.alarm_id.as_str().into();
+                        row.buttons = model(
+                            alarm
+                                .data
+                                .buttons
+                                .iter()
+                                .map(|button| AlarmButtonRow {
+                                    id: button.id.as_str().into(),
+                                    label: button.label.as_str().into(),
+                                })
+                                .collect(),
+                        );
+                        row.busy = alarm.busy();
+                        row.feedback = alarm.feedback.as_str().into();
+                        if let Some(image) = &alarm.image {
+                            row.image = image.clone();
+                            row.has_image = true;
+                        }
+                    }
+                    return row;
+                }
                 let state = self.results.get(&key).map(|(_, state)| state);
                 let (running, has_result, status, tone) = match state {
                     Some(TaskState::Running) => (true, false, "", Status::Working.color()),
@@ -223,28 +331,37 @@ impl App {
                     title = format!("{width} × {height}");
                 }
                 TaskRow {
+                    id: task.id.as_str().into(),
                     title: title.into(),
                     state: status.into(),
                     tone,
                     running,
                     has_result,
+                    ..Default::default()
                 }
             })
             .collect();
         self.panel.set_tasks(model(rows));
-        let output = self
-            .shown_result
-            .as_ref()
-            .and_then(|key| match self.results.get(key) {
+        let output = self.shown_result.as_ref().and_then(|key| {
+            if let Some(run) = self.plugins.get(key) {
+                return run.error.as_deref();
+            }
+            match self.results.get(key) {
                 Some((_, TaskState::Finished(result))) => Some(result.text.as_str()),
                 _ => None,
-            });
+            }
+        });
         self.panel.set_output(output.unwrap_or_default().into());
     }
 
     fn status_update_running(&self, label_id: &str) -> bool {
         self.results.iter().any(|((id, _), (task, state))| {
             id == label_id && task.update_status && matches!(state, TaskState::Running)
+        }) || self.plugins.iter().any(|((id, _), run)| {
+            id == label_id
+                && run.task.update_status
+                && run.running()
+                && run.state == Status::Working
         })
     }
 
@@ -285,6 +402,17 @@ impl App {
         if matches!(self.results.get(&key), Some((_, TaskState::Running))) {
             return;
         }
+        if task.plugin.is_some() {
+            if self.plugins.get(&key).is_none_or(|run| !run.running()) {
+                self.shown_result = Some(key.clone());
+                self.plugins.insert(
+                    key,
+                    plugin::Run::start(task, self.config.variables.clone(), self.directory.clone()),
+                );
+                self.refresh();
+            }
+            return;
+        }
         self.results
             .insert(key.clone(), (task.clone(), TaskState::Running));
         self.shown_result = Some(key.clone());
@@ -303,6 +431,30 @@ impl App {
                 });
             });
         });
+    }
+
+    fn alarm_click(&mut self, task_id: &str, alarm_id: &str, button_id: &str) {
+        if let Some(label_id) = &self.selected
+            && let Some(run) = self
+                .plugins
+                .get_mut(&(label_id.clone(), task_id.to_owned()))
+        {
+            run.click(alarm_id, button_id, &self.directory);
+            self.refresh();
+        }
+    }
+
+    fn dismiss_image(&mut self, task_id: &str, alarm_id: &str) {
+        if let Some(label_id) = &self.selected
+            && let Some(run) = self
+                .plugins
+                .get_mut(&(label_id.clone(), task_id.to_owned()))
+            && let Some(alarm) = &mut run.alarm
+            && alarm.data.alarm_id == alarm_id
+        {
+            alarm.image = None;
+            self.refresh();
+        }
     }
 
     fn finish_task(&mut self, key: TaskKey, task: Task, outcome: tasks::ResultView) {
@@ -342,9 +494,18 @@ impl App {
                         && (running || task.update_status);
                     running || preset.is_some()
                 });
+                self.plugins.retain(|(id, _), run| {
+                    if let Some(preset) = config.matching_task(id, &run.task) {
+                        run.task = preset.clone();
+                        true
+                    } else {
+                        false
+                    }
+                });
                 self.config = config;
                 self.panel.set_notice("配置已读取".into());
                 self.refresh();
+                self.tick_plugins();
             }
             Err(err) => self.panel.set_notice(format!("配置读取失败：{err}").into()),
         }
@@ -486,6 +647,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
     panel.on_run_task(|index| with_app(|app| app.run_task(index)));
+    panel.on_alarm_click(|task, alarm, button| {
+        with_app(|app| app.alarm_click(&task, &alarm, &button))
+    });
+    panel.on_dismiss_image(|task, alarm| with_app(|app| app.dismiss_image(&task, &alarm)));
     panel.on_show_result(|index| {
         with_app(|app| {
             if let Some((key, _)) = app.task(index) {
@@ -517,6 +682,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         config,
         prefs,
         results: HashMap::new(),
+        plugins: HashMap::new(),
+        effects: alarm::Effects::default(),
+        clock: Instant::now(),
         selected: None,
         shown_result: None,
         panel_anchor: None,
@@ -579,6 +747,9 @@ mod tests {
             config: serde_json::from_value(settings.clone()).unwrap(),
             prefs: Preferences::default(),
             results: HashMap::new(),
+            plugins: HashMap::new(),
+            effects: alarm::Effects::default(),
+            clock: Instant::now(),
             selected: Some("label".into()),
             shown_result: None,
             panel_anchor: None,

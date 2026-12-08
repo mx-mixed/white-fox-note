@@ -1,0 +1,134 @@
+# stdio 报警插件
+
+白狐标签启动插件后，通过子进程的标准输入和标准输出交换 JSON-RPC 2.0 消息。每次点击运行会创建一条连接，绑定到当时的标签和任务。外部程序负责判断何时更新状态、报警和解除报警。它可以自行连接 HTTP、SSE 或其他服务。
+
+## 配置任务
+
+在白狐标签中打开「设置 → 编辑标签和任务」，把下面的对象加进对应标签的 `tasks`。保存后选择「重新读取配置」，再点击任务启动插件。将 `alarm-plugin.ps1` 放到 `labels.json` 同目录，或在 `args` 中填入脚本的完整路径。
+
+```json
+{
+  "id": "watch-job",
+  "title": "监控任务",
+  "program": "powershell.exe",
+  "args": ["-NoProfile", "-NonInteractive", "-File", "alarm-plugin.ps1"],
+  "update_status": true,
+  "plugin": {
+    "alarm": {
+      "follow_label": true,
+      "screen_glow": true,
+      "sound": true,
+      "sound_duration_ms": 3500
+    }
+  }
+}
+```
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `plugin` | 省略 | 加入 `{}` 即可启用 stdio 插件模式 |
+| `alarm.follow_label` | `true` | 当前任务报警时，所在标签也红色闪烁 |
+| `alarm.screen_glow` | `false` | 在所有显示器边缘显示红色泛光，鼠标可穿透 |
+| `alarm.sound` | `false` | 报警时播放声音 |
+| `alarm.sound_duration_ms` | `3000` | 声音持续的毫秒数，`0` 表示静音。解除报警时会提前停止 |
+| `update_status` | `false` | 允许任务状态同步到当前标签。标签报警效果由 `follow_label` 控制 |
+
+当前标签里只要还有启用了 `follow_label` 的任务报警，标签就继续闪烁。多个报警的泛光或声音各自按配置计算，至少有一个需要时就继续显示或播放。
+
+插件也支持 `cwd`、动态参数和 `complete_on`。默认 `complete_on: "exit"`，启动时进入「处理中」，正常退出后无主动上报状态则记为「已完成」。设为 `"start"` 时，进程启动成功即记为「已完成」，同时保持 stdio 连接。之后插件仍可上报状态。非零退出码会显示为失败，进程退出、任务移除或白狐退出会解除该连接的报警。修改执行命令会关闭旧连接，修改报警选项会应用到已有报警。`update_status` 启用时，只要标签下还有跟踪状态且处于处理中的任务，标签就显示「处理中」。
+
+## 消息格式
+
+- 使用 UTF-8 无 BOM。每条 JSON 消息占一行，接受 LF 或 CRLF。写完立即 flush。插件 → 白狐的单行 JSON 上限为 64 KiB。
+- 插件从 `stdin` 读协议消息，向 `stdout` 写协议消息。运行日志请写到自己的文件，白狐不采集插件的 `stderr`。
+- 插件可发送带 `id` 的请求或省略 `id` 的通知，支持 JSON-RPC 批量消息。请求成功返回 `result: null`，通知没有回包。白狐向插件发送的 `alarm.action` 也是通知。
+- 作用范围由白狐绑定到子进程连接。方法参数无需传 `label_id` 或 `task_id`，带额外字段的参数会被拒绝。各连接可独立使用相同的报警 ID。这个限制适用于白狐协议，脚本进程仍以当前 Windows 用户权限运行。
+- stdio 本身无需监听端口。若插件还要接收别的程序发来的 HTTP 或 SSE 数据，由插件自行负责。
+
+### `task.state`
+
+更新当前任务。`state` 可选 `pending`、`working`、`done`、`failed`。状态文字与报警效果独立。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"task.state","params":{"state":"working"}}
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"result":null}
+```
+
+### `alarm.raise`
+
+让当前任务红色闪烁，并在任务下方显示一行按钮。下面是一条完整消息，实际发送时保持在同一行。
+
+```json
+{"jsonrpc":"2.0","method":"alarm.raise","params":{"alarm_id":"job-42","buttons":[{"id":"resume","label":"继续","action":{"type":"message","message":{"operation":"resume","job_id":42}}},{"id":"stop","label":"停止","action":{"type":"http","mode":"direct","method":"POST","url":"https://example.com/jobs/42/stop","body":{"reason":"manual"}}},{"id":"details","label":"打开详情","action":{"type":"http","mode":"browser","url":"https://example.com/jobs/42"}},{"id":"preview","label":"查看截图","action":{"type":"image","path":"job-42.png"}}]}}
+```
+
+每条连接同时显示一条报警。重复发送相同的 `alarm_id` 会更新按钮，声音时长从第一次报警算起。发送新 ID 会替换当前报警并重新计时。可省略 `buttons` 或传 `[]`。每条报警最多 12 个按钮，按钮 `id` 在同条报警内唯一，`label` 上限 40 个字符。报警和按钮 ID 均为非空字符串，上限 128 字节。
+
+| `action.type` | 参数 | 点击效果 |
+| --- | --- | --- |
+| `message` | `message`（任意 JSON 值） | 向该插件发送 `alarm.action`，原样携带配置的值 |
+| `http` | `url`、`mode`、`method`、可选 `body` | `direct` 由白狐发起请求，超时为 15 秒。`browser` 通过系统默认浏览器打开 |
+| `image` | `path` 或 `url` | 在当前任务下方显示图片，可手动关闭 |
+
+HTTP 地址支持 HTTP 和 HTTPS。`mode` 默认为 `direct`，`method` 默认为 `GET`。直连支持 `GET`、`HEAD`、`POST`、`PUT`、`PATCH`、`DELETE`，`body` 以 JSON 发送，`GET` 和 `HEAD` 无请求体。直连不跟随重定向，只显示请求结果。`browser` 仅支持 `GET`，使用浏览器自身的会话。如果需要复杂鉴权或消费响应内容，可以用 `message` 交给插件执行。
+
+图片支持 PNG、JPEG、WebP，最多 8 MiB，宽高各最多 4096 像素。相对 `path` 按插件工作目录解析，`url` 可使用 HTTP 或 HTTPS。图片和网络请求在点击相应按钮后才加载或发起。
+
+### `alarm.action`
+
+白狐发给插件的按钮通知。收到后，插件可以继续处理服务端任务，再根据处理结果决定何时解除报警。
+
+```json
+{"jsonrpc":"2.0","method":"alarm.action","params":{"alarm_id":"job-42","button_id":"resume","message":{"operation":"resume","job_id":42}}}
+```
+
+### `alarm.clear`
+
+解除当前任务中 ID 匹配的报警，移除按钮和图片。旧 ID 或已解除的 ID 可以重复发送，不影响当前报警。外部系统已处理报警时，仍由这个任务的插件通过自己的 stdio 连接发送这条消息。
+
+```json
+{"jsonrpc":"2.0","method":"alarm.clear","params":{"alarm_id":"job-42"}}
+```
+
+## 快速试用
+
+把下面内容保存为 `alarm-plugin.ps1`，然后运行上面的「监控任务」。报警出现后点击「确认」，脚本会清除报警并上报完成。
+
+```powershell
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
+
+function Send-Rpc($method, $params) {
+    $line = @{ jsonrpc = '2.0'; method = $method; params = $params } |
+        ConvertTo-Json -Depth 10 -Compress
+    [Console]::WriteLine($line)
+    [Console]::Out.Flush()
+}
+
+Send-Rpc 'task.state' @{ state = 'working' }
+Send-Rpc 'alarm.raise' @{
+    alarm_id = 'demo'
+    buttons = @(@{
+        id = 'ack'
+        label = '确认'
+        action = @{ type = 'message'; message = 'ack' }
+    })
+}
+
+while ($null -ne ($line = [Console]::ReadLine())) {
+    $notice = $line | ConvertFrom-Json
+    if ($notice.method -eq 'alarm.action' -and
+        $notice.params.alarm_id -eq 'demo' -and
+        $notice.params.message -eq 'ack') {
+        Send-Rpc 'alarm.clear' @{ alarm_id = 'demo' }
+        Send-Rpc 'task.state' @{ state = 'done' }
+        break
+    }
+}
+```
+
+协议规范见 [JSON-RPC 2.0](https://www.jsonrpc.org/specification)。
