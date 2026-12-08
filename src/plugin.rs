@@ -29,6 +29,9 @@ use windows_sys::Win32::{
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_BUTTONS: usize = 12;
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
+const CONTROL_ROWS: u8 = 12;
+const CONTROL_COLUMNS: u8 = 6;
+const MAX_CONTROLS: usize = CONTROL_ROWS as usize * CONTROL_COLUMNS as usize;
 
 enum Event {
     Started,
@@ -198,6 +201,69 @@ pub struct Button {
     action: Action,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetControls {
+    items: Vec<Control>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveControls {
+    ids: Vec<String>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub id: String,
+    #[serde(rename = "type")]
+    kind: ControlKind,
+    pub row: u8,
+    pub column: u8,
+    pub text: String,
+    pub hover: Option<String>,
+    action: Option<Action>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ControlKind {
+    Button,
+    Label,
+}
+
+impl Control {
+    pub fn is_button(&self) -> bool {
+        self.kind == ControlKind::Button
+    }
+
+    fn valid(&self) -> bool {
+        valid_id(&self.id)
+            && (1..=CONTROL_ROWS).contains(&self.row)
+            && (1..=CONTROL_COLUMNS).contains(&self.column)
+            && !self.text.trim().is_empty()
+            && self.text.chars().count() <= 80
+            && !self.text.chars().any(char::is_control)
+            && match self.kind {
+                ControlKind::Button => {
+                    self.hover.is_none() && self.action.as_ref().is_some_and(Action::valid)
+                }
+                ControlKind::Label => {
+                    self.action.is_none()
+                        && self.hover.as_ref().is_none_or(|hover| {
+                            hover.chars().count() <= 600
+                                && !hover.chars().any(|c| c.is_control() && c != '\n')
+                        })
+                }
+            }
+    }
+
+    fn position(&self) -> (u8, u8) {
+        (self.row, self.column)
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -260,6 +326,8 @@ enum Call {
     State(Status),
     Raise(Raise),
     Clear(String),
+    SetControls(Vec<Control>),
+    RemoveControls(Vec<String>),
 }
 
 type RpcError = (i32, &'static str);
@@ -299,6 +367,16 @@ fn parse_call(value: &Value) -> Result<(Option<&Value>, Result<Call, RpcError>),
         "alarm.clear" => parameters::<Clear>(params).and_then(|clear| {
             valid_id(&clear.alarm_id)
                 .then_some(Call::Clear(clear.alarm_id))
+                .ok_or(INVALID_PARAMS)
+        }),
+        "controls.set" => parameters::<SetControls>(params).and_then(|args| {
+            (args.items.len() <= MAX_CONTROLS && args.items.iter().all(Control::valid))
+                .then_some(Call::SetControls(args.items))
+                .ok_or(INVALID_PARAMS)
+        }),
+        "controls.remove" => parameters::<RemoveControls>(params).and_then(|args| {
+            (args.ids.len() <= MAX_CONTROLS && args.ids.iter().all(|id| valid_id(id)))
+                .then_some(Call::RemoveControls(args.ids))
                 .ok_or(INVALID_PARAMS)
         }),
         _ => Err((-32601, "Method not found")),
@@ -370,12 +448,17 @@ impl Action {
 pub struct ActiveAlarm {
     pub data: Raise,
     pub raised_at: Instant,
+    pub action: ActionFeedback,
+}
+
+#[derive(Default)]
+pub struct ActionFeedback {
     pub image: Option<slint::Image>,
     pub feedback: String,
     action_result: Option<Receiver<Result<ActionResult, String>>>,
 }
 
-impl ActiveAlarm {
+impl ActionFeedback {
     pub fn busy(&self) -> bool {
         self.action_result.is_some()
     }
@@ -406,12 +489,36 @@ impl ActiveAlarm {
         }
         true
     }
+
+    fn click(
+        &mut self,
+        action: &Action,
+        cwd: PathBuf,
+        outbound: &SyncSender<Value>,
+        notification: impl FnOnce(&Value) -> Value,
+    ) {
+        self.feedback.clear();
+        if let Action::Message { message } = action {
+            if outbound.try_send(notification(message)).is_err() {
+                self.feedback = "无法向插件发送消息".into();
+            }
+        } else {
+            let action = action.clone();
+            let (send, receive) = mpsc::sync_channel(1);
+            self.action_result = Some(receive);
+            thread::spawn(move || {
+                let _ = send.send(run_action(action, &cwd).map_err(|err| err.to_string()));
+            });
+        }
+    }
 }
 
 pub struct Run {
     pub task: Task,
     pub state: Status,
     pub alarm: Option<ActiveAlarm>,
+    controls: HashMap<String, Control>,
+    pub control_action: Option<(String, ActionFeedback)>,
     pub error: Option<String>,
     session: Option<Session>,
     explicit_state: bool,
@@ -428,6 +535,8 @@ impl Run {
             task,
             state: Status::Working,
             alarm: None,
+            controls: HashMap::new(),
+            control_action: None,
             error: None,
             session: Some(session),
             explicit_state: false,
@@ -438,8 +547,19 @@ impl Run {
         self.session.is_some()
     }
 
+    pub fn controls(&self) -> impl Iterator<Item = &Control> {
+        self.controls.values()
+    }
+
     pub fn poll(&mut self) -> bool {
-        let mut changed = self.alarm.as_mut().is_some_and(ActiveAlarm::poll_action);
+        let mut changed = self
+            .alarm
+            .as_mut()
+            .is_some_and(|alarm| alarm.action.poll_action());
+        changed |= self
+            .control_action
+            .as_mut()
+            .is_some_and(|(_, action)| action.poll_action());
         for _ in 0..32 {
             let Some(session) = &self.session else { break };
             let event = match session.events.try_recv() {
@@ -481,6 +601,8 @@ impl Run {
     fn close(&mut self, outcome: Result<(), String>) {
         self.session = None;
         self.alarm = None;
+        self.controls.clear();
+        self.control_action = None;
         if let Err(err) = outcome {
             self.state = Status::Failed;
             self.error = Some(err);
@@ -505,17 +627,19 @@ impl Run {
 
     fn single_call(&mut self, value: &Value, changed: &mut bool) -> Option<Value> {
         match parse_call(value) {
-            Ok((id, Ok(call))) => {
-                *changed |= self.apply(call);
-                id.map(|id| json!({"jsonrpc":"2.0", "id":id, "result":null}))
-            }
-            Ok((id, Err(error))) => id.map(|id| rpc_error(id.clone(), error)),
+            Ok((id, call)) => match call.and_then(|call| self.apply(call)) {
+                Ok(applied) => {
+                    *changed |= applied;
+                    id.map(|id| json!({"jsonrpc":"2.0", "id":id, "result":null}))
+                }
+                Err(error) => id.map(|id| rpc_error(id.clone(), error)),
+            },
             Err(error) => Some(rpc_error(Value::Null, error)),
         }
     }
 
-    fn apply(&mut self, call: Call) -> bool {
-        match call {
+    fn apply(&mut self, call: Call) -> Result<bool, RpcError> {
+        let changed = match call {
             Call::State(state) => {
                 self.explicit_state = true;
                 let changed = self.state != state;
@@ -526,7 +650,7 @@ impl Run {
                 let mut raised_at = Instant::now();
                 if let Some(active) = &self.alarm {
                     if active.data == data {
-                        return false;
+                        return Ok(false);
                     }
                     if active.data.alarm_id == data.alarm_id {
                         raised_at = active.raised_at;
@@ -535,9 +659,7 @@ impl Run {
                 self.alarm = Some(ActiveAlarm {
                     data,
                     raised_at,
-                    image: None,
-                    feedback: String::new(),
-                    action_result: None,
+                    action: ActionFeedback::default(),
                 });
                 true
             }
@@ -548,18 +670,88 @@ impl Run {
                     .is_some_and(|alarm| alarm.data.alarm_id == id)
                 {
                     self.alarm = None;
-                    return true;
+                    return Ok(true);
                 }
                 false
             }
+            Call::SetControls(items) => return self.set_controls(items),
+            Call::RemoveControls(ids) => {
+                let mut changed = false;
+                for id in ids {
+                    changed |= self.controls.remove(&id).is_some();
+                    self.discard_control_action(&id);
+                }
+                changed
+            }
+        };
+        Ok(changed)
+    }
+
+    fn set_controls(&mut self, items: Vec<Control>) -> Result<bool, RpcError> {
+        let ids: HashSet<_> = items.iter().map(|item| item.id.as_str()).collect();
+        let mut occupied: HashSet<_> = self
+            .controls
+            .values()
+            .filter(|item| !ids.contains(item.id.as_str()))
+            .map(Control::position)
+            .collect();
+        if ids.len() != items.len() || items.iter().any(|item| !occupied.insert(item.position())) {
+            return Err(INVALID_PARAMS);
         }
+        let mut changed = false;
+        for item in items {
+            let previous = self.controls.get(&item.id);
+            if previous == Some(&item) {
+                continue;
+            }
+            if previous.is_some_and(|previous| previous.action != item.action) {
+                self.discard_control_action(&item.id);
+            }
+            self.controls.insert(item.id.clone(), item);
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn discard_control_action(&mut self, id: &str) {
+        if self
+            .control_action
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == id)
+        {
+            self.control_action = None;
+        }
+    }
+
+    pub fn click_control(&mut self, id: &str, directory: &Path) {
+        let Some(session) = &self.session else { return };
+        let Some(action) = self.controls.get(id).and_then(|item| item.action.as_ref()) else {
+            return;
+        };
+        if self
+            .control_action
+            .as_ref()
+            .is_some_and(|(_, feedback)| feedback.busy())
+        {
+            return;
+        }
+        let cwd = tasks::working_directory(self.task.cwd.as_deref(), directory);
+        let (_, feedback) = self
+            .control_action
+            .insert((id.to_owned(), ActionFeedback::default()));
+        feedback.click(action, cwd, &session.outbound, |message| {
+            json!({
+                "jsonrpc":"2.0", "method":"controls.action",
+                "params":{"id":id, "message":message}
+            })
+        });
     }
 
     pub fn click(&mut self, alarm_id: &str, button_id: &str, directory: &Path) {
         let (Some(session), Some(alarm)) = (&self.session, &mut self.alarm) else {
             return;
         };
-        if alarm.data.alarm_id != alarm_id || alarm.busy() {
+        if alarm.data.alarm_id != alarm_id || alarm.action.busy() {
             return;
         }
         let Some(button) = alarm
@@ -570,24 +762,15 @@ impl Run {
         else {
             return;
         };
-        alarm.feedback.clear();
-        if let Action::Message { message } = &button.action {
-            let notification = json!({
-                "jsonrpc":"2.0", "method":"alarm.action",
-                "params":{"alarm_id":alarm_id, "button_id":button_id, "message":message}
+        let cwd = tasks::working_directory(self.task.cwd.as_deref(), directory);
+        alarm
+            .action
+            .click(&button.action, cwd, &session.outbound, |message| {
+                json!({
+                        "jsonrpc":"2.0", "method":"alarm.action",
+                        "params":{"alarm_id":alarm_id, "button_id":button_id, "message":message}
+                })
             });
-            if session.outbound.try_send(notification).is_err() {
-                alarm.feedback = "无法向插件发送消息".into();
-            }
-        } else {
-            let action = button.action.clone();
-            let cwd = tasks::working_directory(self.task.cwd.as_deref(), directory);
-            let (send, receive) = mpsc::sync_channel(1);
-            alarm.action_result = Some(receive);
-            thread::spawn(move || {
-                let _ = send.send(run_action(action, &cwd).map_err(|err| err.to_string()));
-            });
-        }
     }
 }
 
@@ -794,6 +977,8 @@ mod tests {
             task,
             state: Status::Working,
             alarm: None,
+            controls: HashMap::new(),
+            control_action: None,
             error: None,
             session: None,
             explicit_state: false,
@@ -804,18 +989,18 @@ mod tests {
                 buttons: Vec::new(),
             })
         };
-        run.apply(raise("same"));
+        run.apply(raise("same")).unwrap();
         let time = run.alarm.as_ref().unwrap().raised_at;
-        assert!(!run.apply(raise("same")));
+        assert!(!run.apply(raise("same")).unwrap());
         let update = parameters::<Raise>(&json!({"alarm_id":"same","buttons":[
             {"id":"1","label":"OK","action":{"type":"message","message":true}}
         ]}))
         .unwrap_or_else(|_| panic!("invalid fixture"));
-        assert!(run.apply(Call::Raise(update)));
+        assert!(run.apply(Call::Raise(update)).unwrap());
         assert_eq!(run.alarm.as_ref().unwrap().raised_at, time);
-        assert!(run.apply(raise("other")));
-        assert!(!run.apply(Call::Clear("same".into())));
-        assert!(run.apply(Call::Clear("other".into())));
+        assert!(run.apply(raise("other")).unwrap());
+        assert!(!run.apply(Call::Clear("same".into())).unwrap());
+        assert!(run.apply(Call::Clear("other".into())).unwrap());
         assert!(run.alarm.is_none());
     }
 

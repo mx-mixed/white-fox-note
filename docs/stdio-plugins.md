@@ -1,6 +1,6 @@
-# stdio 报警插件
+# stdio 插件
 
-白狐标签启动插件后，通过子进程的标准输入和标准输出交换 JSON-RPC 2.0 消息。每次点击运行会创建一条连接，绑定到当时的标签和任务。外部程序负责判断何时更新状态、报警和解除报警。它可以自行连接 HTTP、SSE 或其他服务。
+白狐标签启动插件后，通过子进程的标准输入和标准输出交换 JSON-RPC 2.0 消息。每次点击运行会创建一条连接，绑定到当时的标签和任务。外部程序决定何时显示或移除控件、更新状态、报警和解除报警。它可以自行连接 HTTP、SSE 或其他服务。
 
 ## 配置任务
 
@@ -37,14 +37,14 @@
 
 插件也支持 `cwd`、动态参数和 `complete_on`。默认 `complete_on: "exit"`，启动时进入「处理中」，正常退出后无主动上报状态则记为「已完成」。设为 `"start"` 时，进程启动成功即记为「已完成」，同时保持 stdio 连接。之后插件仍可上报状态。非零退出码会显示为失败，进程退出、任务移除或白狐退出会解除该连接的报警。修改执行命令会关闭旧连接，修改报警选项会应用到已有报警。`update_status` 启用时，只要标签下还有跟踪状态且处于处理中的任务，标签就显示「处理中」。
 
-配置标签级 `complete_when` 时，插件任务可以与普通任务一起参与完成条件。插件处于 `done` 时记入成功，任务的 `update_status` 由标签级规则接管。详见 [所有或指定任务完成后更新标签](../README.md#所有或指定任务完成后更新标签)。
+配置标签级 `complete_when` 时，插件任务可以与普通任务一起参与完成条件。插件处于 `done` 时记入成功，任务的 `update_status` 由标签级规则接管。详见 [按任务完成情况更新标签](../README.md#按任务完成情况更新标签)。
 
 ## 消息格式
 
 - 使用 UTF-8 无 BOM。每条 JSON 消息占一行，接受 LF 或 CRLF。写完立即 flush。插件 → 白狐的单行 JSON 上限为 64 KiB。
 - 插件从 `stdin` 读协议消息，向 `stdout` 写协议消息。运行日志请写到自己的文件，白狐不采集插件的 `stderr`。
-- 插件可发送带 `id` 的请求或省略 `id` 的通知，支持 JSON-RPC 批量消息。请求成功返回 `result: null`，通知没有回包。白狐向插件发送的 `alarm.action` 也是通知。
-- 作用范围由白狐绑定到子进程连接。方法参数无需传 `label_id` 或 `task_id`，带额外字段的参数会被拒绝。各连接可独立使用相同的报警 ID。这个限制适用于白狐协议，脚本进程仍以当前 Windows 用户权限运行。
+- 插件可发送带 `id` 的请求或省略 `id` 的通知，支持 JSON-RPC 批量消息。请求成功返回 `result: null`，通知没有回包。白狐向插件发送的 `controls.action` 和 `alarm.action` 也是通知。
+- 作用范围由白狐绑定到子进程连接。方法参数无需传 `label_id` 或 `task_id`，带额外字段的参数会被拒绝。各连接可独立使用相同的控件和报警 ID。这个限制适用于白狐协议，脚本进程仍以当前 Windows 用户权限运行。
 - stdio 本身无需监听端口。若插件还要接收别的程序发来的 HTTP 或 SSE 数据，由插件自行负责。
 
 ### `task.state`
@@ -57,6 +57,35 @@
 
 ```json
 {"jsonrpc":"2.0","id":1,"result":null}
+```
+
+### `controls.set`
+
+在当前任务下方显示按钮或文字。插件可在启动后立即发送，然后随外部状态更新。普通控件与报警独立，进程退出或连接关闭时清除。
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"controls.set","params":{"items":[{"id":"status","type":"label","row":1,"column":1,"text":"等待确认","hover":"数据已拉取，点击确认后继续处理。"},{"id":"confirm","type":"button","row":1,"column":2,"text":"确认","action":{"type":"message","message":{"operation":"confirm"}}}]}}
+```
+
+- `row` 从 1 到 12，`column` 从 1 到 6。未占用的格子保留空位，排不下的列可横向滚动。
+- `id` 在该任务连接内唯一，最多 128 字节。`text` 最多 80 个字符。文字控件可通过 `hover` 提供最多 600 个字符的详情，鼠标悬停时显示。
+- `button` 需要 `action`，支持回传消息、HTTP 请求和显示图片。动作参数和下文报警按钮一致。`label` 支持可选的 `hover`，不执行动作。
+- 消息只更新列出的控件。复用同一 `id` 可换文案、动作或位置。一个格子只允许一个控件。如果需要交换两个控件的位置，可在同一条请求里更新它们。发生冲突时整条请求被拒绝，带 `id` 的请求收到 `-32602`。
+
+### `controls.remove`
+
+按 ID 移除当前任务的控件。可一次移除多个控件，未知 ID 可以直接忽略。
+
+```json
+{"jsonrpc":"2.0","method":"controls.remove","params":{"ids":["confirm"]}}
+```
+
+### `controls.action`
+
+点击普通控件的 `message` 按钮时，白狐向原插件进程发送通知，原样携带该按钮配置的值。
+
+```json
+{"jsonrpc":"2.0","method":"controls.action","params":{"id":"confirm","message":{"operation":"confirm"}}}
 ```
 
 ### `alarm.raise`
@@ -97,7 +126,7 @@ HTTP 地址支持 HTTP 和 HTTPS。`mode` 默认为 `direct`，`method` 默认�
 
 ## 快速试用
 
-把下面内容保存为 `alarm-plugin.ps1`，然后运行上面的「监控任务」。报警出现后点击「确认」，脚本会清除报警并上报完成。
+把下面内容保存为 `alarm-plugin.ps1`，然后运行上面的「监控任务」。任务下方会显示文字和「确认」按钮。悬停文字可看详情，点击「确认」后，脚本会移除控件并上报完成。
 
 ```powershell
 $utf8 = [System.Text.UTF8Encoding]::new($false)
@@ -112,21 +141,19 @@ function Send-Rpc($method, $params) {
 }
 
 Send-Rpc 'task.state' @{ state = 'working' }
-Send-Rpc 'alarm.raise' @{
-    alarm_id = 'demo'
-    buttons = @(@{
-        id = 'ack'
-        label = '确认'
-        action = @{ type = 'message'; message = 'ack' }
-    })
+Send-Rpc 'controls.set' @{
+    items = @(
+        @{ id = 'status'; type = 'label'; row = 1; column = 1; text = '等待确认'; hover = '点击确认后完成任务。' }
+        @{ id = 'ack'; type = 'button'; row = 1; column = 2; text = '确认'; action = @{ type = 'message'; message = 'ack' } }
+    )
 }
 
 while ($null -ne ($line = [Console]::ReadLine())) {
     $notice = $line | ConvertFrom-Json
-    if ($notice.method -eq 'alarm.action' -and
-        $notice.params.alarm_id -eq 'demo' -and
+    if ($notice.method -eq 'controls.action' -and
+        $notice.params.id -eq 'ack' -and
         $notice.params.message -eq 'ack') {
-        Send-Rpc 'alarm.clear' @{ alarm_id = 'demo' }
+        Send-Rpc 'controls.remove' @{ ids = @('status', 'ack') }
         Send-Rpc 'task.state' @{ state = 'done' }
         break
     }

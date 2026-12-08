@@ -84,12 +84,13 @@ pub struct Label {
 pub enum CompletionRule {
     All {},
     Selected { tasks: Vec<String> },
+    AtLeast { count: usize },
 }
 
 impl Label {
     fn requires(&self, id: &str) -> bool {
         match &self.complete_when {
-            Some(CompletionRule::All {}) => true,
+            Some(CompletionRule::All {} | CompletionRule::AtLeast { .. }) => true,
             Some(CompletionRule::Selected { tasks }) => tasks.iter().any(|task| task == id),
             None => false,
         }
@@ -97,6 +98,13 @@ impl Label {
 
     pub fn required_tasks(&self) -> impl Iterator<Item = &Task> {
         self.tasks.iter().filter(|task| self.requires(&task.id))
+    }
+
+    fn completion_target(&self) -> usize {
+        match &self.complete_when {
+            Some(CompletionRule::AtLeast { count }) => *count,
+            _ => self.required_tasks().count(),
+        }
     }
 
     fn validate_completion_rule(&self, task_ids: &HashSet<&str>) -> io::Result<()> {
@@ -109,6 +117,12 @@ impl Label {
         match &self.complete_when {
             Some(CompletionRule::All {}) if task_ids.is_empty() => {
                 Err(invalid("标签至少需要一个任务".to_owned()))
+            }
+            Some(CompletionRule::AtLeast { count }) if *count == 0 || *count > task_ids.len() => {
+                Err(invalid(format!(
+                    "count 必须在 1 到标签的任务总数之间（任务数 {}）",
+                    task_ids.len()
+                )))
             }
             Some(CompletionRule::Selected { tasks }) => {
                 if tasks.is_empty() {
@@ -240,8 +254,14 @@ impl Preferences {
     }
 
     pub fn completion_met(&self, label: &Label) -> bool {
-        let mut required = label.required_tasks().peekable();
-        required.peek().is_some() && required.all(|task| self.task_completed(label, task))
+        let target = label.completion_target();
+        target > 0
+            && label
+                .required_tasks()
+                .filter(|task| self.task_completed(label, task))
+                .take(target)
+                .count()
+                == target
     }
 
     pub fn record_completion(&mut self, label: &Label, task: &Task, complete: bool) -> bool {
@@ -404,6 +424,8 @@ mod tests {
         ]});
         for (rule, expected) in [
             (json!({"mode":"all","tasks":["check"]}), "unknown field"),
+            (json!({"mode":"at_least","count":0}), "count 必须在 1"),
+            (json!({"mode":"at_least","count":2}), "count 必须在 1"),
             (json!({"mode":"selected","tasks":[]}), "至少需要一个任务 ID"),
             (
                 json!({"mode":"selected","tasks":["extra"]}),

@@ -90,8 +90,15 @@ impl App {
                     .iter()
                     .map(|task| {
                         i32::from(task.buttons.row_count() > 0) * 42
-                            + i32::from(task.has_image) * 190
-                            + i32::from(!task.feedback.is_empty()) * 24
+                            + task.control_rows * 36
+                            + i32::from(task.control_columns > 3) * 13
+                            + [&task.alarm_result, &task.control_result]
+                                .into_iter()
+                                .map(|result| {
+                                    i32::from(result.has_image) * 190
+                                        + i32::from(!result.feedback.is_empty()) * 24
+                                })
+                                .sum::<i32>()
                     })
                     .sum::<i32>()
                     .min(300)
@@ -200,6 +207,7 @@ impl App {
             self.close_panel();
             return;
         }
+        self.panel.set_tasks(model(Vec::new()));
         self.selected = Some(label.id.clone());
         self.shown_result = None;
         self.panel.set_settings(false);
@@ -291,10 +299,12 @@ impl App {
             .set_status_index(Status::ALL.iter().position(|item| *item == status).unwrap() as i32);
         self.panel
             .set_status_update_running(self.status_update_running(&label.id));
+        let current = self.panel.get_tasks();
         let rows = label
             .tasks
             .iter()
-            .map(|task| {
+            .enumerate()
+            .map(|(index, task)| {
                 let key = (label.id.clone(), task.id.clone());
                 if let Some(run) = self.plugins.get(&key) {
                     let mut row = TaskRow {
@@ -307,10 +317,42 @@ impl App {
                         has_result: run.error.is_some(),
                         ..Default::default()
                     };
+                    let previous = current
+                        .row_data(index)
+                        .filter(|previous| previous.id == row.id);
+                    let mut controls = run
+                        .controls()
+                        .map(|control| ControlRow {
+                            id: control.id.as_str().into(),
+                            row: i32::from(control.row),
+                            column: i32::from(control.column),
+                            text: control.text.as_str().into(),
+                            hover: control.hover.as_deref().unwrap_or_default().into(),
+                            button: control.is_button(),
+                        })
+                        .collect::<Vec<_>>();
+                    controls.sort_unstable_by_key(|control| (control.row, control.column));
+                    row.control_rows = controls.last().map_or(0, |control| control.row);
+                    row.control_columns = controls
+                        .iter()
+                        .map(|control| control.column)
+                        .max()
+                        .unwrap_or(0);
+                    row.controls = sync_model(
+                        previous
+                            .as_ref()
+                            .map(|row| row.controls.clone())
+                            .unwrap_or_default(),
+                        controls,
+                    );
+                    if let Some((_, action)) = &run.control_action {
+                        row.control_result = action.into();
+                    }
                     if let Some(alarm) = &run.alarm {
                         row.alarm = true;
                         row.alarm_id = alarm.data.alarm_id.as_str().into();
-                        row.buttons = model(
+                        row.buttons = sync_model(
+                            previous.map(|row| row.buttons).unwrap_or_default(),
                             alarm
                                 .data
                                 .buttons
@@ -321,12 +363,7 @@ impl App {
                                 })
                                 .collect(),
                         );
-                        row.busy = alarm.busy();
-                        row.feedback = alarm.feedback.as_str().into();
-                        if let Some(image) = &alarm.image {
-                            row.image = image.clone();
-                            row.has_image = true;
-                        }
+                        row.alarm_result = (&alarm.action).into();
                     }
                     return row;
                 }
@@ -361,7 +398,7 @@ impl App {
                 }
             })
             .collect();
-        self.panel.set_tasks(model(rows));
+        self.panel.set_tasks(sync_model(current, rows));
         let output = self.shown_result.as_ref().and_then(|key| {
             if let Some(run) = self.plugins.get(key) {
                 return run.error.as_deref();
@@ -477,16 +514,35 @@ impl App {
         }
     }
 
+    fn control_click(&mut self, task_id: &str, control_id: &str) {
+        if let Some(label_id) = &self.selected
+            && let Some(run) = self
+                .plugins
+                .get_mut(&(label_id.clone(), task_id.to_owned()))
+        {
+            run.click_control(control_id, &self.directory);
+            self.refresh();
+        }
+    }
+
     fn dismiss_image(&mut self, task_id: &str, alarm_id: &str) {
         if let Some(label_id) = &self.selected
             && let Some(run) = self
                 .plugins
                 .get_mut(&(label_id.clone(), task_id.to_owned()))
-            && let Some(alarm) = &mut run.alarm
-            && alarm.data.alarm_id == alarm_id
         {
-            alarm.image = None;
-            self.refresh();
+            let feedback = if alarm_id.is_empty() {
+                run.control_action.as_mut().map(|(_, action)| action)
+            } else {
+                run.alarm
+                    .as_mut()
+                    .filter(|alarm| alarm.data.alarm_id == alarm_id)
+                    .map(|alarm| &mut alarm.action)
+            };
+            if let Some(feedback) = feedback {
+                feedback.image = None;
+                self.refresh();
+            }
         }
     }
 
@@ -570,8 +626,35 @@ impl App {
     }
 }
 
+impl From<&plugin::ActionFeedback> for ActionDetails {
+    fn from(action: &plugin::ActionFeedback) -> Self {
+        Self {
+            busy: action.busy(),
+            feedback: action.feedback.as_str().into(),
+            image: action.image.clone().unwrap_or_default(),
+            has_image: action.image.is_some(),
+        }
+    }
+}
+
 fn model<T: Clone + 'static>(rows: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(rows))
+}
+
+fn sync_model<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>) -> ModelRc<T> {
+    let Some(current_rows) = current.as_any().downcast_ref::<VecModel<T>>() else {
+        return model(rows);
+    };
+    if current_rows.row_count() == rows.len() {
+        for (index, row) in rows.into_iter().enumerate() {
+            if current_rows.row_data(index).as_ref() != Some(&row) {
+                current_rows.set_row_data(index, row);
+            }
+        }
+    } else {
+        current_rows.set_vec(rows);
+    }
+    current
 }
 
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
@@ -705,6 +788,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
     panel.on_run_task(|index| with_app(|app| app.run_task(index)));
+    panel.on_control_click(|task, control| with_app(|app| app.control_click(&task, &control)));
     panel.on_alarm_click(|task, alarm, button| {
         with_app(|app| app.alarm_click(&task, &alarm, &button))
     });
@@ -939,5 +1023,133 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(app.prefs.completion_met(app.config.label("label").unwrap()));
+    }
+
+    #[test]
+    fn any_four_of_five_distinct_successes_complete_a_label() {
+        let directory = tempfile::tempdir().unwrap();
+        let tasks = (1..=5).map(|id| {
+            serde_json::json!({"id":id.to_string(),"title":format!("Task {id}"),"program":"cmd.exe"})
+        }).collect::<Vec<_>>();
+        let mut app = test_app(
+            directory.path(),
+            serde_json::json!({
+                "labels": [{"id":"label","title":"Build","complete_when":{"mode":"at_least","count":4},"tasks":tasks}]
+            }),
+        );
+        let finish = |app: &mut App, index, ok| {
+            let (key, task) = app.task(index).unwrap();
+            app.finish_task(
+                key,
+                task,
+                tasks::ResultView {
+                    ok,
+                    text: String::new(),
+                },
+            );
+        };
+        for index in [4, 0, 2, 4] {
+            finish(&mut app, index, true);
+            assert!(app.status("label", Status::Pending) == Status::Pending);
+        }
+        finish(&mut app, 1, false);
+        assert!(app.status("label", Status::Pending) == Status::Pending);
+        finish(&mut app, 3, true);
+        assert!(app.status("label", Status::Pending) == Status::Done);
+    }
+
+    #[test]
+    fn stdio_controls_click_and_remove_without_an_alarm() {
+        use slint::{
+            LogicalPosition, PhysicalSize,
+            platform::{PointerEventButton, WindowEvent},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(
+            directory.path(),
+            serde_json::json!({
+                "labels": [{
+                    "id":"label","title":"Build","tasks": [{
+                        "id":"notify","title":"Notify","program":"powershell.exe","plugin":{},"args":[
+                            "-NoProfile","-NonInteractive","-Command",r#"
+                        [Console]::WriteLine('{"jsonrpc":"2.0","method":"controls.set","params":{"items":[{"id":"status","type":"label","row":1,"column":1,"text":"Ready","hover":"Awaiting confirmation"},{"id":"ack","type":"button","row":2,"column":2,"text":"Confirm","action":{"type":"message","message":{"operation":"ack"}}}]}}')
+                        [Console]::WriteLine('{"jsonrpc":"2.0","id":10,"method":"controls.set","params":{"items":[{"id":"status","type":"label","row":2,"column":2,"text":"Conflict"}]}}')
+                        $conflict = [Console]::ReadLine() | ConvertFrom-Json
+                        if ($conflict.id -ne 10 -or $conflict.error.code -ne -32602) { exit 6 }
+                        $ack = [Console]::ReadLine() | ConvertFrom-Json
+                        if ($ack.method -ne 'controls.action' -or $ack.params.id -ne 'ack' -or $ack.params.message.operation -ne 'ack') { exit 7 }
+                        [Console]::WriteLine('[{"jsonrpc":"2.0","method":"controls.remove","params":{"ids":["ack"]}},{"jsonrpc":"2.0","method":"controls.set","params":{"items":[{"id":"status","type":"label","row":1,"column":2,"text":"Confirmed"}]}}]')
+                        [Console]::ReadLine() | Out-Null
+                        "#
+                        ]
+                    }]
+                }]
+            }),
+        );
+        let clicked = Rc::new(RefCell::new(None));
+        let selection = clicked.clone();
+        app.panel.on_control_click(move |task, id| {
+            *selection.borrow_mut() = Some((task, id));
+        });
+        app.run_task(0);
+        let wait_for_controls = |app: &mut App, count| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                app.tick_plugins();
+                let row = app.panel.get_tasks().row_data(0).unwrap();
+                if row.controls.row_count() == count {
+                    return row;
+                }
+                assert!(Instant::now() < deadline, "plugin controls did not update");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let row = wait_for_controls(&mut app, 2);
+        assert!(!row.alarm && row.running);
+        assert_eq!((row.control_rows, row.control_columns), (2, 2));
+        assert_eq!(
+            row.controls.row_data(0).unwrap().hover,
+            "Awaiting confirmation"
+        );
+        app.panel.show().unwrap();
+        let window = app.panel.window();
+        window.set_size(PhysicalSize::new(368, 430));
+        let hint_visible = || {
+            window
+                .take_snapshot()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .filter(|pixel| (pixel.r, pixel.g, pixel.b) == (43, 43, 39))
+                .take(100)
+                .count()
+                == 100
+        };
+        assert!(!hint_visible());
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(52., 187.),
+        });
+        assert!(hint_visible());
+        let position = LogicalPosition::new(225., 222.);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        assert!(!hint_visible());
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        let (task, button) = clicked
+            .borrow_mut()
+            .take()
+            .expect("button in second row and column");
+        app.control_click(&task, &button);
+        let row = wait_for_controls(&mut app, 1);
+        assert!(!row.alarm && row.running);
+        let control = row.controls.row_data(0).unwrap();
+        assert_eq!((control.row, control.column), (1, 2));
+        assert_eq!(control.text, "Confirmed");
     }
 }
