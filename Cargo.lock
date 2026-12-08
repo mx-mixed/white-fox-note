@@ -843,6 +843,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
+name = "croner"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecc2cf2521b1ad228da5c87b135855eb146b4aed7a2da389afc682c540e5d515"
+dependencies = [
+ "chrono",
+]
+
+[[package]]
 name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5108,8 +5117,10 @@ dependencies = [
 
 [[package]]
 name = "white-fox-note"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
+ "chrono",
+ "croner",
  "image",
  "raw-window-handle",
  "ring",

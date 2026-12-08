@@ -1,6 +1,8 @@
+use crate::reset;
+use chrono::{DateTime, TimeZone};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -77,6 +79,8 @@ pub struct Label {
     #[serde(default)]
     pub tasks: Vec<Task>,
     pub complete_when: Option<CompletionRule>,
+    #[serde(default = "reset::Schedule::daily")]
+    pub reset_cron: Option<reset::Schedule>,
 }
 
 #[derive(Deserialize)]
@@ -241,9 +245,46 @@ pub struct Preferences {
     pub statuses: HashMap<String, Status>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     task_completions: HashMap<String, HashMap<String, String>>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    reset_periods: HashMap<String, reset::Period>,
 }
 
 impl Preferences {
+    pub fn apply_scheduled_resets<Tz: TimeZone>(
+        &mut self,
+        config: &Config,
+        now: &DateTime<Tz>,
+    ) -> (bool, HashSet<String>) {
+        let mut changed = false;
+        let mut reset = HashSet::new();
+        for label in &config.labels {
+            let Some(schedule) = &label.reset_cron else {
+                changed |= self.reset_periods.remove(&label.id).is_some();
+                continue;
+            };
+            let Some(current) = schedule.period_at(now) else {
+                continue;
+            };
+            match self.reset_periods.entry(label.id.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(current);
+                    changed = true;
+                }
+                Entry::Occupied(mut slot) if current.should_replace(slot.get()) => {
+                    if current.elapsed_since(slot.get()) {
+                        self.statuses.insert(label.id.clone(), Status::Pending);
+                        self.task_completions.remove(&label.id);
+                        reset.insert(label.id.clone());
+                    }
+                    slot.insert(current);
+                    changed = true;
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        (changed, reset)
+    }
+
     pub fn task_completed(&self, label: &Label, task: &Task) -> bool {
         label.requires(&task.id)
             && self
@@ -413,6 +454,70 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reset_periods_are_independent_and_catch_up_once_after_restart() {
+        let local = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let time = |day, hour, minute, second| {
+            local
+                .with_ymd_and_hms(2026, 12, day, hour, minute, second)
+                .unwrap()
+        };
+        let config: Config = serde_json::from_value(json!({"labels": [
+            {"id":"daily","title":"Daily","complete_when":{"mode":"all"},
+            "tasks":[{"id":"check","title":"Check","program":"cmd.exe"}]},
+            {"id":"noon","title":"Noon","reset_cron":"0 12 * * *"},
+            {"id":"disabled","title":"Disabled","reset_cron":null}
+        ]}))
+        .unwrap();
+        let daily = config.label("daily").unwrap();
+        let mut prefs = Preferences::default();
+        prefs.record_completion(daily, &daily.tasks[0], true);
+        prefs.mark_label_complete(daily);
+        prefs.statuses.insert("noon".into(), Status::Done);
+        prefs.statuses.insert("disabled".into(), Status::Done);
+        let (changed, reset) = prefs.apply_scheduled_resets(&config, &time(4, 23, 59, 59));
+        assert!(changed && reset.is_empty());
+        let mut prefs: Preferences =
+            serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+        let (changed, reset) = prefs.apply_scheduled_resets(&config, &time(5, 0, 0, 0));
+        assert!(changed);
+        assert_eq!(reset, HashSet::from(["daily".into()]));
+        assert!(prefs.statuses["daily"] == Status::Pending && !prefs.completion_met(daily));
+        assert!(prefs.statuses["noon"] == Status::Done);
+
+        let (_, reset) = prefs.apply_scheduled_resets(&config, &time(8, 12, 5, 0));
+        assert_eq!(reset, HashSet::from(["daily".into(), "noon".into()]));
+        assert!(prefs.statuses["disabled"] == Status::Done);
+        prefs.statuses.insert("daily".into(), Status::Done);
+        for now in [time(8, 12, 6, 0), time(7, 8, 0, 0), time(8, 13, 0, 0)] {
+            let (changed, reset) = prefs.apply_scheduled_resets(&config, &now);
+            assert!(!changed && reset.is_empty());
+            assert!(prefs.statuses["daily"] == Status::Done);
+        }
+    }
+
+    #[test]
+    fn changed_cron_starts_at_the_next_scheduled_boundary() {
+        let now = |minute| {
+            chrono::Utc
+                .with_ymd_and_hms(2026, 12, 8, 16, minute, 0)
+                .unwrap()
+        };
+        let mut settings = json!({"labels": [{"id":"daily","title":"Daily"}]});
+        let config = serde_json::from_value(settings.clone()).unwrap();
+        let mut prefs = Preferences::default();
+        prefs.statuses.insert("daily".into(), Status::Done);
+        prefs.apply_scheduled_resets(&config, &now(5));
+        settings["labels"][0]["reset_cron"] = json!("*/10 * * * *");
+        let config = serde_json::from_value(settings).unwrap();
+        assert!(prefs.apply_scheduled_resets(&config, &now(5)).1.is_empty());
+        assert!(prefs.statuses["daily"] == Status::Done);
+        assert_eq!(
+            prefs.apply_scheduled_resets(&config, &now(10)).1,
+            HashSet::from(["daily".into()])
+        );
+    }
 
     #[test]
     fn completion_conditions_require_real_unique_tasks_in_the_same_label() {

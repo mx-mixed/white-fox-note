@@ -516,6 +516,7 @@ impl ActionFeedback {
 pub struct Run {
     pub task: Task,
     pub state: Status,
+    pub label_state_current: bool,
     pub alarm: Option<ActiveAlarm>,
     controls: HashMap<String, Control>,
     pub control_action: Option<(String, ActionFeedback)>,
@@ -534,6 +535,7 @@ impl Run {
         Self {
             task,
             state: Status::Working,
+            label_state_current: true,
             alarm: None,
             controls: HashMap::new(),
             control_action: None,
@@ -570,6 +572,7 @@ impl Run {
             match event {
                 Event::Started if self.task.complete_on == CompleteOn::Start => {
                     self.state = Status::Done;
+                    self.label_state_current = true;
                     changed = true;
                 }
                 Event::Started => {}
@@ -605,9 +608,13 @@ impl Run {
         self.control_action = None;
         if let Err(err) = outcome {
             self.state = Status::Failed;
+            self.label_state_current = true;
             self.error = Some(err);
-        } else if !self.explicit_state {
+        } else if !self.explicit_state
+            && (self.label_state_current || self.task.complete_on == CompleteOn::Exit)
+        {
             self.state = Status::Done;
+            self.label_state_current = true;
         }
     }
 
@@ -642,8 +649,9 @@ impl Run {
         let changed = match call {
             Call::State(state) => {
                 self.explicit_state = true;
-                let changed = self.state != state;
+                let changed = self.state != state || !self.label_state_current;
                 self.state = state;
+                self.label_state_current = true;
                 changed
             }
             Call::Raise(data) => {
@@ -976,6 +984,7 @@ mod tests {
         let mut run = Run {
             task,
             state: Status::Working,
+            label_state_current: true,
             alarm: None,
             controls: HashMap::new(),
             control_action: None,

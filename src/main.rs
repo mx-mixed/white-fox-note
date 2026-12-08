@@ -5,8 +5,10 @@ mod config;
 mod desktop;
 mod engine;
 mod plugin;
+mod reset;
 mod tasks;
 
+use chrono::{DateTime, Local, TimeZone, Utc};
 use config::{Config, Preferences, Status, Task};
 use desktop::{Bar, ClickAway};
 use engine::Engine;
@@ -30,7 +32,7 @@ slint::include_modules!();
 
 type TaskKey = (String, String);
 enum TaskState {
-    Running,
+    Running { current_period: bool },
     Finished(tasks::ResultView),
 }
 
@@ -44,6 +46,7 @@ struct App {
     plugins: HashMap<TaskKey, plugin::Run>,
     effects: alarm::Effects,
     clock: Instant,
+    checked_reset_minute: Option<i64>,
     selected: Option<String>,
     shown_result: Option<TaskKey>,
     panel_anchor: Option<f32>,
@@ -67,6 +70,7 @@ impl App {
 
     fn tick(&mut self) {
         self.dismiss_outside_click();
+        self.check_scheduled_resets();
         self.tick_plugins();
         let panel_height = if self.panel.get_settings() {
             358
@@ -138,6 +142,51 @@ impl App {
         }
     }
 
+    fn check_scheduled_resets(&mut self) {
+        let now = Utc::now();
+        if self.checked_reset_minute != Some(now.timestamp().div_euclid(60)) {
+            self.reset_labels_at(&now.with_timezone(&Local));
+        }
+    }
+
+    fn reset_labels_at<Tz: TimeZone>(&mut self, now: &DateTime<Tz>) {
+        self.checked_reset_minute = Some(now.timestamp().div_euclid(60));
+        let (changed, reset) = self.prefs.apply_scheduled_resets(&self.config, now);
+        if changed {
+            self.save_preferences();
+        }
+        if reset.is_empty() {
+            return;
+        }
+        self.results.retain(|(label_id, _), (_, state)| {
+            if !reset.contains(label_id) {
+                return true;
+            }
+            match state {
+                TaskState::Running { current_period } => {
+                    *current_period = false;
+                    true
+                }
+                TaskState::Finished(_) => false,
+            }
+        });
+        self.plugins.retain(|(label_id, _), run| {
+            if !reset.contains(label_id) {
+                return true;
+            }
+            run.label_state_current = false;
+            run.running()
+        });
+        if self
+            .shown_result
+            .as_ref()
+            .is_some_and(|(label_id, _)| reset.contains(label_id))
+        {
+            self.shown_result = None;
+        }
+        self.refresh();
+    }
+
     fn tick_plugins(&mut self) {
         let now = Instant::now();
         let mut changed = false;
@@ -147,8 +196,11 @@ impl App {
         for ((label_id, _), run) in &mut self.plugins {
             let previous = run.state;
             let was_running = run.running();
+            let was_current = run.label_state_current;
             changed |= run.poll();
-            if previous != run.state || was_running && !run.running() {
+            if run.label_state_current
+                && (!was_current || previous != run.state || was_running && !run.running())
+            {
                 if let Some(label) = self.config.label(label_id)
                     && label.complete_when.is_some()
                 {
@@ -369,7 +421,7 @@ impl App {
                 }
                 let state = self.results.get(&key).map(|(_, state)| state);
                 let (running, has_result, status, tone) = match state {
-                    Some(TaskState::Running) => (true, false, "", Status::Working.color()),
+                    Some(TaskState::Running { .. }) => (true, false, "", Status::Working.color()),
                     Some(TaskState::Finished(result)) if result.ok => {
                         (false, true, "完成", Status::Done.color())
                     }
@@ -420,10 +472,18 @@ impl App {
             return false;
         }
         self.results.iter().any(|((id, _), (task, state))| {
-            id == label_id && task.update_status && matches!(state, TaskState::Running)
+            id == label_id
+                && task.update_status
+                && matches!(
+                    state,
+                    TaskState::Running {
+                        current_period: true
+                    }
+                )
         }) || self.plugins.iter().any(|((id, _), run)| {
             id == label_id
                 && run.task.update_status
+                && run.label_state_current
                 && run.running()
                 && run.state == Status::Working
         })
@@ -460,10 +520,11 @@ impl App {
     }
 
     fn run_task(&mut self, index: i32) {
+        self.check_scheduled_resets();
         let Some((key, task)) = self.task(index) else {
             return;
         };
-        if matches!(self.results.get(&key), Some((_, TaskState::Running))) {
+        if matches!(self.results.get(&key), Some((_, TaskState::Running { .. }))) {
             return;
         }
         if self.plugins.get(&key).is_some_and(plugin::Run::running) {
@@ -483,8 +544,15 @@ impl App {
             self.refresh();
             return;
         }
-        self.results
-            .insert(key.clone(), (task.clone(), TaskState::Running));
+        self.results.insert(
+            key.clone(),
+            (
+                task.clone(),
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
         self.shown_result = Some(key.clone());
         if task.fit_work_area {
             self.close_panel();
@@ -547,6 +615,7 @@ impl App {
     }
 
     fn finish_task(&mut self, key: TaskKey, task: Task, outcome: tasks::ResultView) {
+        self.check_scheduled_resets();
         let label_id = key.0.clone();
         if let Some(preset) = self.config.matching_task(&label_id, &task) {
             let update_status = preset.update_status;
@@ -581,10 +650,11 @@ impl App {
     }
 
     fn reload(&mut self) {
+        self.check_scheduled_resets();
         match Config::load(&self.directory.join("labels.json")) {
             Ok(config) => {
                 self.results.retain(|(id, _), (task, state)| {
-                    let running = matches!(state, TaskState::Running);
+                    let running = matches!(state, TaskState::Running { .. });
                     let preset = config.matching_task(id, task);
                     // A completed run only counts if its outcome was tracked at completion.
                     task.update_status = preset.is_some_and(|preset| preset.update_status)
@@ -618,6 +688,8 @@ impl App {
                 }
                 self.config = config;
                 self.panel.set_notice("配置已读取".into());
+                self.checked_reset_minute = None;
+                self.check_scheduled_resets();
                 self.refresh();
                 self.tick_plugins();
             }
@@ -777,6 +849,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     panel.on_choose_status(|index| {
         with_app(|app| {
+            app.check_scheduled_resets();
             if let Some(id) = app.selected.clone()
                 && !app.status_update_running(&id)
                 && let Some(status) = Status::ALL.get(index as usize)
@@ -817,7 +890,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     panel.on_reload_config(|| with_app(App::reload));
     sidebar.show()?;
-    let app = App {
+    let mut app = App {
         sidebar,
         panel,
         directory,
@@ -827,6 +900,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         plugins: HashMap::new(),
         effects: alarm::Effects::default(),
         clock: Instant::now(),
+        checked_reset_minute: None,
         selected: None,
         shown_result: None,
         panel_anchor: None,
@@ -836,6 +910,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         bar: None,
         engine: Engine::new(),
     };
+    app.check_scheduled_resets();
     app.refresh();
     APP.set(Some(app));
     let timer = Timer::default();
@@ -882,6 +957,7 @@ mod tests {
             plugins: HashMap::new(),
             effects: alarm::Effects::default(),
             clock: Instant::now(),
+            checked_reset_minute: None,
             selected: Some("label".into()),
             shown_result: None,
             panel_anchor: None,
@@ -912,14 +988,28 @@ mod tests {
             ok,
             text: "output".into(),
         };
-        app.results
-            .insert(lookup_key.clone(), (lookup.clone(), TaskState::Running));
+        app.results.insert(
+            lookup_key.clone(),
+            (
+                lookup.clone(),
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
         assert!(!app.status_update_running("label"));
         app.finish_task(lookup_key, lookup, result(false));
         assert!(!app.prefs.statuses.contains_key("label"));
 
-        app.results
-            .insert(build_key.clone(), (build.clone(), TaskState::Running));
+        app.results.insert(
+            build_key.clone(),
+            (
+                build.clone(),
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
         assert!(app.status("label", Status::Pending) == Status::Working);
         app.finish_task(build_key.clone(), build.clone(), result(true));
         assert!(app.status("label", Status::Pending) == Status::Done);
@@ -927,8 +1017,15 @@ mod tests {
         assert!(app.status("label", Status::Pending) == Status::Failed);
 
         // A new configuration takes effect even for a command that is still running.
-        app.results
-            .insert(build_key.clone(), (build.clone(), TaskState::Running));
+        app.results.insert(
+            build_key.clone(),
+            (
+                build.clone(),
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
         app.shown_result = Some(build_key.clone());
         settings["labels"][0]["tasks"][1]["update_status"] = false.into();
         fs::write(app.directory.join("labels.json"), settings.to_string()).unwrap();
@@ -958,8 +1055,15 @@ mod tests {
             ok,
             text: String::new(),
         };
-        app.results
-            .insert(check_key.clone(), (check.clone(), TaskState::Running));
+        app.results.insert(
+            check_key.clone(),
+            (
+                check.clone(),
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
         assert!(app.status("label", Status::Pending) == Status::Pending);
         app.finish_task(check_key.clone(), check, result(true));
         app.finish_task(pack_key.clone(), pack.clone(), result(false));
@@ -1059,7 +1163,7 @@ mod tests {
     }
 
     #[test]
-    fn stdio_controls_click_and_remove_without_an_alarm() {
+    fn an_active_plugin_can_report_new_progress_after_a_label_reset() {
         use slint::{
             LogicalPosition, PhysicalSize,
             platform::{PointerEventButton, WindowEvent},
@@ -1070,7 +1174,7 @@ mod tests {
             serde_json::json!({
                 "labels": [{
                     "id":"label","title":"Build","tasks": [{
-                        "id":"notify","title":"Notify","program":"powershell.exe","plugin":{},"args":[
+                    "id":"notify","title":"Notify","program":"powershell.exe","plugin":{},"update_status":true,"args":[
                             "-NoProfile","-NonInteractive","-Command",r#"
                         [Console]::WriteLine('{"jsonrpc":"2.0","method":"controls.set","params":{"items":[{"id":"status","type":"label","row":1,"column":1,"text":"Ready","hover":"Awaiting confirmation"},{"id":"ack","type":"button","row":2,"column":2,"text":"Confirm","action":{"type":"message","message":{"operation":"ack"}}}]}}')
                         [Console]::WriteLine('{"jsonrpc":"2.0","id":10,"method":"controls.set","params":{"items":[{"id":"status","type":"label","row":2,"column":2,"text":"Conflict"}]}}')
@@ -1078,7 +1182,7 @@ mod tests {
                         if ($conflict.id -ne 10 -or $conflict.error.code -ne -32602) { exit 6 }
                         $ack = [Console]::ReadLine() | ConvertFrom-Json
                         if ($ack.method -ne 'controls.action' -or $ack.params.id -ne 'ack' -or $ack.params.message.operation -ne 'ack') { exit 7 }
-                        [Console]::WriteLine('[{"jsonrpc":"2.0","method":"controls.remove","params":{"ids":["ack"]}},{"jsonrpc":"2.0","method":"controls.set","params":{"items":[{"id":"status","type":"label","row":1,"column":2,"text":"Confirmed"}]}}]')
+                        [Console]::WriteLine('[{"jsonrpc":"2.0","method":"controls.remove","params":{"ids":["ack"]}},{"jsonrpc":"2.0","method":"controls.set","params":{"items":[{"id":"status","type":"label","row":1,"column":2,"text":"Confirmed"}]}},{"jsonrpc":"2.0","method":"task.state","params":{"state":"working"}}]')
                         [Console]::ReadLine() | Out-Null
                         "#
                         ]
@@ -1106,6 +1210,20 @@ mod tests {
         };
         let row = wait_for_controls(&mut app, 2);
         assert!(!row.alarm && row.running);
+        assert!(app.status("label", Status::Pending) == Status::Working);
+        let later = Local::now().fixed_offset() + chrono::Days::new(2);
+        app.reset_labels_at(&later);
+        assert!(app.status("label", Status::Working) == Status::Pending);
+        assert!(app.panel.get_tasks().row_data(0).unwrap().running);
+        assert_eq!(
+            app.panel
+                .get_tasks()
+                .row_data(0)
+                .unwrap()
+                .controls
+                .row_count(),
+            2
+        );
         assert_eq!((row.control_rows, row.control_columns), (2, 2));
         assert_eq!(
             row.controls.row_data(0).unwrap().hover,
@@ -1148,8 +1266,60 @@ mod tests {
         app.control_click(&task, &button);
         let row = wait_for_controls(&mut app, 1);
         assert!(!row.alarm && row.running);
+        assert!(app.status("label", Status::Pending) == Status::Working);
         let control = row.controls.row_data(0).unwrap();
         assert_eq!((control.row, control.column), (1, 2));
         assert_eq!(control.text, "Confirmed");
+    }
+
+    #[test]
+    fn scheduled_reset_clears_previous_results_and_preserves_running_tasks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(
+            directory.path(),
+            serde_json::json!({
+                "labels": [{
+                    "id":"label","title":"Tasks","status":"done","tasks":[
+                        {"id":"completed","title":"Completed","program":"cmd.exe","update_status":true},
+                        {"id":"running","title":"Running","program":"cmd.exe","update_status":true}
+                    ]
+                }]
+            }),
+        );
+        let (completed_key, completed) = app.task(0).unwrap();
+        let (running_key, running) = app.task(1).unwrap();
+        app.results.insert(
+            completed_key.clone(),
+            (
+                completed,
+                TaskState::Finished(tasks::ResultView {
+                    ok: true,
+                    text: "previous day".into(),
+                }),
+            ),
+        );
+        app.results.insert(
+            running_key.clone(),
+            (
+                running,
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
+        app.shown_result = Some(completed_key.clone());
+        let before = Utc.with_ymd_and_hms(2026, 12, 7, 23, 59, 59).unwrap();
+        app.reset_labels_at(&before);
+        assert!(app.status("label", Status::Done) == Status::Working);
+        app.reset_labels_at(&(before + chrono::TimeDelta::seconds(1)));
+        assert!(app.status("label", Status::Done) == Status::Pending);
+        assert!(app.shown_result.is_none());
+        assert!(!app.results.contains_key(&completed_key));
+        assert!(matches!(
+            app.results[&running_key].1,
+            TaskState::Running {
+                current_period: false
+            }
+        ));
     }
 }

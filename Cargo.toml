@@ -1,6 +1,6 @@
 [package]
 name = "white-fox-note"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.95"
 description = "A Windows desktop sidebar for task labels and preset commands"
@@ -8,6 +8,8 @@ license = "MIT"
 repository = "https://github.com/mx-mixed/white-fox-note"
 
 [dependencies]
+chrono = "0.4"
+croner = { version = "5.0", default-features = false, features = ["chrono"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 raw-window-handle = "0.6"
 ring = "0.17"
