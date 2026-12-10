@@ -1,4 +1,4 @@
-import { ScrollView } from "std-widgets.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct LabelRow { id: string, title: string, status: string, tone: color, alarm: bool, hidden: bool }
 export struct AlarmButtonRow { id: string, label: string }
@@ -475,6 +475,26 @@ component ButtonDetails inherits VerticalLayout {
     }
 }
 
+component NoteTool inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+    callback hovered(string);
+    height: 27px;
+    border-width: 1px; border-radius: 5px; border-color: active ? #b39452 : #d4cbbb;
+    background: active ? #ffe18a : area.has-hover ? #fff0be : #f8f5ed;
+    Text {
+        text: root.text; color: #27241d; font-size: 13px;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover ? root.label : ""); }
+    }
+}
+
 export component Panel inherits Window {
     title: "白狐标签 · 详情";
     no-frame: true;
@@ -489,6 +509,9 @@ export component Panel inherits Window {
     in property <bool> editing;
     in property <bool> pinned;
     in property <string> note-error;
+    in property <string> note-title;
+    in property <string> note-cron;
+    in property <bool> note-markdown;
     in property <bool> auto-hide;
     in property <bool> blink;
     in property <string> heading;
@@ -515,6 +538,10 @@ export component Panel inherits Window {
     callback edit-config();
     callback reload-config();
     callback quit();
+    callback note-edit-title(string);
+    callback note-edit-cron(string);
+    callback note-to-task();
+    callback note-action(string);
 
     Rectangle {
         width: parent.width; height: parent.height;
@@ -679,9 +706,53 @@ export component Panel inherits Window {
     if root.header-hint != "": Hint {
         x: parent.width - 126px; y: 45px; width: 115px; height: 23px; text: root.header-hint;
     }
+    private property <string> note-hint;
+    if root.note && root.editing && !root.read-only: VerticalLayout {
+        x: 12px; y: 74px; width: parent.width - 24px; height: 98px;
+        alignment: start; spacing: 6px;
+        LineEdit {
+            height: 29px; text: root.note-title;
+            placeholder-text: "标签名";
+            edited(text) => { root.note-edit-title(text); }
+        }
+        HorizontalLayout {
+            height: 29px; spacing: 4px;
+            NoteTool { width: 52px; text: "记事"; active: true; }
+            NoteTool { width: 52px; text: "任务"; label: "转换为任务标签并打开配置文件";
+                clicked => { root.note-to-task(); } hovered(hint) => { root.note-hint = hint; } }
+            LineEdit {
+                text: root.note-cron; placeholder-text: "重置时间 (crontab)";
+                accepted(text) => { root.note-edit-cron(text); }
+            }
+        }
+        HorizontalLayout {
+            height: 27px; spacing: 3px; alignment: start;
+            NoteTool { width: 48px; text: "富文本"; active: !root.note-markdown;
+                clicked => { root.note-action("rich"); } }
+            NoteTool { width: 76px; text: "Markdown"; active: root.note-markdown;
+                clicked => { root.note-action("markdown"); } }
+            if !root.note-markdown: NoteTool { width: 25px; text: "B"; label: "加粗";
+                clicked => { root.note-action("bold"); } hovered(hint) => { root.note-hint = hint; } }
+            if !root.note-markdown: NoteTool { width: 25px; text: "𝘐"; label: "斜体";
+                clicked => { root.note-action("italic"); } hovered(hint) => { root.note-hint = hint; } }
+            if !root.note-markdown: NoteTool { width: 25px; text: "S̶"; label: "删除线";
+                clicked => { root.note-action("strike"); } hovered(hint) => { root.note-hint = hint; } }
+            if !root.note-markdown: NoteTool { width: 25px; text: "•≡"; label: "项目符号";
+                clicked => { root.note-action("bullet"); } hovered(hint) => { root.note-hint = hint; } }
+            NoteTool { width: 30px; text: "图"; label: "插入图片";
+                clicked => { root.note-action("picture"); } hovered(hint) => { root.note-hint = hint; } }
+            if !root.note-markdown: NoteTool { width: 25px; text: "−"; label: "缩小选中的图片";
+                clicked => { root.note-action("smaller"); } hovered(hint) => { root.note-hint = hint; } }
+            if !root.note-markdown: NoteTool { width: 25px; text: "+"; label: "放大选中的图片";
+                clicked => { root.note-action("larger"); } hovered(hint) => { root.note-hint = hint; } }
+        }
+    }
+    if root.note && root.editing && root.note-hint != "": Hint {
+        x: 12px; y: 173px; width: parent.width - 24px; height: 23px; text: root.note-hint;
+    }
     if root.note && root.note-error != "": Text {
-        x: 12px; y: 78px; width: parent.width - 24px; text: root.note-error;
-        color:#903428; wrap:word-wrap;
+        x: 12px; y: parent.height - 32px; width: parent.width - 24px; height: 29px;
+        text: root.note-error; color: #903428; overflow: elide; vertical-alignment: center;
     }
     if root.settings && root.engine-info-hovered && root.desktop-hint != "": Hint {
         x: 16px; y: parent.height - 63px;

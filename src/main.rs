@@ -72,10 +72,7 @@ impl App {
             .click_away
             .as_ref()
             .is_some_and(ClickAway::take_dismissal);
-        if dismissed
-            && !self.workspace.panel_pin
-            && !self.note.as_ref().is_some_and(|note| note.dialog_open)
-        {
+        if dismissed && !self.workspace.panel_pin {
             self.close_panel();
         }
     }
@@ -141,8 +138,7 @@ impl App {
         }
         let panel = (self.panel_open && !self.panel_handle.is_null()).then_some(self.panel_handle);
         let auto_hide = self.prefs.auto_hide;
-        let keep_open = self.workspace.keep_sidebar()
-            || self.note.as_ref().is_some_and(|note| note.dialog_open);
+        let keep_open = self.workspace.keep_sidebar();
         let hidden = match bar.update(auto_hide, panel, keep_open) {
             Ok(hidden) => hidden,
             Err(err) => {
@@ -795,7 +791,7 @@ thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 
 fn with_app(action: impl FnOnce(&mut App)) {
     APP.with(|slot| {
-        // The native menu and WebView2 can pump messages during a callback.
+        // Native menus and file dialogs can pump messages during a callback.
         if let Ok(mut slot) = slot.try_borrow_mut()
             && let Some(app) = slot.as_mut()
         {
@@ -909,6 +905,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_toggle_mode(toggle_mode);
     panel.on_dismiss(|| with_app(App::close_panel));
     panel.on_toggle_edit(|| with_app(App::toggle_edit));
+    panel.on_note_edit_title(|text| with_app(|app| app.note_edit_title(text.as_str())));
+    panel.on_note_edit_cron(|text| with_app(|app| app.note_edit_cron(text.as_str())));
+    panel.on_note_to_task(|| with_app(App::note_to_task));
+    panel.on_note_action(|action| with_app(|app| app.note_action(action.as_str())));
     panel.on_toggle_pin(|| with_app(App::toggle_panel_pin));
     panel.on_begin_drag(|| with_app(App::begin_panel_drag));
     panel.window().on_close_requested(|| {

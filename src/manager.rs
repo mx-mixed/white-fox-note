@@ -4,7 +4,7 @@ use crate::{
     desktop,
     labels::{Hidden, Page},
     model,
-    notes::{Editor, EventFromEditor},
+    notes::{Editor, Format},
     tray::{Menu, Tray},
 };
 use chrono::{Local, NaiveDate};
@@ -121,7 +121,7 @@ impl App {
         self.panel.set_settings(false);
         self.refresh();
         self.open_panel(anchor);
-        self.show_note_view();
+        self.sync_note_fields();
         if edit && !self.panel_handle.is_null() {
             desktop::foreground(self.panel_handle);
         }
@@ -373,10 +373,17 @@ impl App {
         {
             self.edit_config();
         } else {
-            self.poll_note();
-            self.workspace.editing = !self.workspace.editing;
+            let editing = !self.workspace.editing;
+            if let Some(note) = &mut self.note
+                && let Err(error) = note.set_editing(editing)
+            {
+                self.panel.set_note_error(error.to_string().into());
+                return;
+            }
+            self.workspace.editing = editing;
+            self.panel.set_note_error("".into());
+            self.sync_note_fields();
             self.refresh();
-            self.show_note_view();
         }
     }
 
@@ -392,105 +399,127 @@ impl App {
             && self.panel.get_note_error().is_empty()
         {
             self.close_note();
-            match Editor::open(id, &self.directory, &self.panel.window().window_handle()) {
-                Ok(note) => self.note = Some(note),
+            let result = Editor::open(
+                id,
+                &self.directory,
+                self.panel_handle,
+                self.workspace.editing,
+            );
+            match result {
+                Ok(note) => {
+                    self.panel
+                        .set_note_markdown(note.format() == Format::Markdown);
+                    self.note = Some(note);
+                }
                 Err(err) => self
                     .panel
                     .set_note_error(format!("无法打开记事编辑器：{err}").into()),
             }
         }
-        if let Some(note) = &mut self.note
-            && let Some(bounds) = desktop::rect(self.panel_handle)
-        {
-            note.update(
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
-                self.panel_handle,
-            );
+        if let Some(note) = &mut self.note {
+            note.update();
         }
     }
 
-    fn show_note_view(&self) {
-        if let Some(note) = &self.note
-            && let Some(label) = self.config.label(&note.id)
+    fn sync_note_fields(&self) {
+        if let Some(label) = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.config.label(id))
+            && label.kind == LabelKind::Note
         {
-            note.view(
-                &label.title,
-                label.reset_cron.as_ref().map(|plan| plan.expression()),
-                self.workspace.editing,
-                !self.prefs.labels.trash.contains(&note.id),
+            self.panel.set_note_title(label.title.clone().into());
+            self.panel.set_note_cron(
+                label
+                    .reset_cron
+                    .as_ref()
+                    .map_or("", |plan| plan.expression())
+                    .into(),
             );
         }
     }
 
     pub(super) fn poll_note(&mut self) {
-        let Some(note) = &self.note else { return };
-        let id = note.id.clone();
-        let events = note.events();
-        for event in events {
-            let Some(note) = &mut self.note else { break };
-            if matches!(event, EventFromEditor::Ready) {
-                note.ready = true;
-                self.show_note_view();
-                continue;
-            }
-            if let EventFromEditor::Dialog { open } = event {
-                note.dialog_open = open;
-                continue;
-            }
-            if !self.workspace.editing || self.prefs.labels.trash.contains(&id) {
-                continue;
-            }
-            let result = match event {
-                EventFromEditor::Title { text }
-                    if !text.trim().is_empty() && text.chars().count() <= 120 =>
-                {
-                    self.edit_label_property(&id, "title", json!(text))
-                }
-                EventFromEditor::Reset { value } => self.edit_label_property(
-                    &id,
-                    "reset_cron",
-                    if value.is_empty() {
-                        Value::Null
-                    } else {
-                        json!(value)
-                    },
-                ),
-                EventFromEditor::LabelKind { task: true } => {
-                    if let Err(err) = note.save() {
-                        note.report(&err.to_string());
-                        continue;
-                    }
-                    self.edit_label_property(&id, "type", json!("task"))
-                        .map(|()| {
-                            self.workspace.editing = false;
-                            self.note = None;
-                            self.refresh();
-                            self.edit_config();
-                        })
-                }
-                EventFromEditor::Format { format } => {
-                    note.set_format(format);
-                    Ok(())
-                }
-                EventFromEditor::Body { format, text } => {
-                    note.set_body(format, text);
-                    Ok(())
-                }
-                EventFromEditor::Image { id, source } => note.insert_image(id, source),
-                _ => Ok(()),
-            };
-            if let Err(err) = result
-                && let Some(note) = &self.note
-            {
-                note.report(&err.to_string());
-            }
-        }
         if let Some(note) = &mut self.note
-            && let Err(err) = note.save()
+            && let Err(error) = note.poll()
         {
-            note.report(&err.to_string());
+            self.panel.set_note_error(error.to_string().into());
         }
+    }
+
+    fn editable_note_id(&self) -> Option<String> {
+        let id = self.selected.as_ref()?;
+        (self.workspace.editing && self.panel.get_note() && !self.prefs.labels.trash.contains(id))
+            .then(|| id.clone())
+    }
+
+    pub(super) fn note_edit_title(&mut self, title: &str) {
+        if let Some(id) = self.editable_note_id()
+            && !title.trim().is_empty()
+            && title.chars().count() <= 120
+        {
+            let result = self.edit_label_property(&id, "title", json!(title));
+            self.note_result(result);
+        }
+    }
+
+    pub(super) fn note_edit_cron(&mut self, value: &str) {
+        if let Some(id) = self.editable_note_id() {
+            let value = if value.trim().is_empty() {
+                Value::Null
+            } else {
+                json!(value.trim())
+            };
+            let result = self.edit_label_property(&id, "reset_cron", value);
+            self.note_result(result);
+        }
+    }
+
+    pub(super) fn note_to_task(&mut self) {
+        let Some(id) = self.editable_note_id() else {
+            return;
+        };
+        let result = (|| {
+            if let Some(note) = &mut self.note {
+                note.save()?;
+            }
+            self.edit_label_property(&id, "type", json!("task"))
+        })();
+        if result.is_ok() {
+            self.workspace.editing = false;
+            self.note = None;
+            self.refresh();
+            self.edit_config();
+        }
+        self.note_result(result);
+    }
+
+    pub(super) fn note_action(&mut self, action: &str) {
+        if self.editable_note_id().is_none() {
+            return;
+        }
+        if let Some(note) = &mut self.note {
+            let result = note.action(action);
+            self.panel
+                .set_note_markdown(note.format() == Format::Markdown);
+            if action == "picture"
+                && let Some(click_away) = &self.click_away
+            {
+                // The file dialog is separate from the panel's window.
+                click_away.take_dismissal();
+            }
+            self.note_result(result);
+        }
+    }
+
+    fn note_result(&self, result: io::Result<()>) {
+        self.panel.set_note_error(
+            result
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+                .into(),
+        );
     }
 
     fn edit_label_property(&mut self, id: &str, field: &str, value: Value) -> io::Result<()> {
@@ -510,16 +539,15 @@ impl App {
         if field == "reset_cron" {
             self.checked_reset_minute = None;
         }
-        if let Some(note) = &self.note {
-            note.report("");
-        }
         self.refresh();
         Ok(())
     }
 
     pub(super) fn close_note(&mut self) {
         self.poll_note();
-        self.note.take();
+        if let Some(mut note) = self.note.take() {
+            self.note_result(note.save());
+        }
     }
 
     pub(super) fn update_tray(&mut self) {

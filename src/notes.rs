@@ -1,23 +1,28 @@
+mod native;
+mod rtf;
+
 use crate::{config, desktop};
-use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, html};
-use raw_window_handle::HasWindowHandle;
+use base64::prelude::*;
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, codecs::bmp::BmpDecoder};
+use native::{ClipboardImage, Control, Style};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fs, io,
+    io::Cursor,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
 };
-use windows_sys::Win32::Foundation::HWND;
-use wry::{
-    Rect, WebContext, WebView, WebViewBuilder,
-    dpi::{PhysicalPosition, PhysicalSize},
+use windows::Win32::UI::Controls::RichEdit::CHARRANGE;
+use windows_sys::Win32::{
+    Foundation::{HWND, RECT},
+    UI::WindowsAndMessaging::GetClientRect,
 };
 
 const DOCUMENT_LIMIT: usize = 48 * 1024 * 1024;
 const ASSET_LIMIT: usize = 12 * 1024 * 1024;
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(400);
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Format {
     #[default]
@@ -29,126 +34,171 @@ pub enum Format {
 #[serde(default)]
 struct Document {
     format: Format,
+    // Preserve the previous release's body when writing the native representation.
+    #[serde(skip_serializing_if = "String::is_empty")]
     rich: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rich_rtf: Option<String>,
     markdown: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum EventFromEditor {
-    Ready,
-    Title { text: String },
-    LabelKind { task: bool },
-    Reset { value: String },
-    Format { format: Format },
-    Body { format: Format, text: String },
-    Image { id: String, source: String },
-    Dialog { open: bool },
 }
 
 pub struct Editor {
     pub id: String,
-    pub dialog_open: bool,
-    pub ready: bool,
-    webview: WebView,
-    _context: WebContext,
-    events: Receiver<EventFromEditor>,
+    parent: HWND,
+    control: Control,
     document: Document,
-    images: HashMap<String, String>,
     path: PathBuf,
-    size: (i32, i32, i32),
-    dirty: bool,
+    editing: bool,
+    layout: Option<(i32, i32, i32, bool)>,
+    modified_at: Option<Instant>,
+    needs_save: bool,
 }
 
 impl Editor {
-    pub fn open(
-        id: String,
-        directory: &Path,
-        window: &impl HasWindowHandle,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
-        let name: String = digest
-            .as_ref()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let path = directory.join("notes").join(name).join("document.json");
+    pub fn open(id: String, directory: &Path, parent: HWND, editing: bool) -> io::Result<Self> {
+        let path = directory
+            .join("notes")
+            .join(asset_key(id.as_bytes()))
+            .join("document.json");
         let document = match config::read_json(&path) {
             Ok(document) => document,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Document::default(),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
-        let images = load_images(&path.with_file_name("images"))?;
-        let (out, events) = mpsc::channel();
-        let mut context = WebContext::new(Some(directory.join("note-webview")));
-        let webview = WebViewBuilder::new_with_web_context(&mut context)
-            .with_html(include_str!("../ui/note.html"))
-            .with_navigation_handler(|uri| {
-                uri == "about:blank" || uri.starts_with("data:text/html")
-            })
-            .with_ipc_handler(move |request| {
-                let message = request.body();
-                if message.len() <= DOCUMENT_LIMIT
-                    && let Ok(event) = serde_json::from_str(message)
-                {
-                    let _ = out.send(event);
-                }
-            })
-            .with_bounds(Rect {
-                position: PhysicalPosition::new(0, 74).into(),
-                size: PhysicalSize::new(1, 1).into(),
-            })
-            .build_as_child(window)?;
-        Ok(Self {
+        let editor = Self {
             id,
-            dialog_open: false,
-            ready: false,
-            webview,
-            _context: context,
-            events,
+            parent,
+            control: Control::new(parent)?,
             document,
-            images,
             path,
-            size: (0, 0, 0),
-            dirty: false,
-        })
+            editing,
+            layout: None,
+            modified_at: None,
+            needs_save: false,
+        };
+        editor.render()?;
+        Ok(editor)
     }
 
-    pub fn events(&self) -> Vec<EventFromEditor> {
-        self.events.try_iter().take(128).collect()
+    pub fn format(&self) -> Format {
+        self.document.format
     }
 
-    pub fn view(&self, title: &str, reset: Option<&str>, editing: bool, can_switch: bool) {
-        if !self.ready {
+    pub fn update(&mut self) {
+        let mut bounds = RECT::default();
+        if unsafe { GetClientRect(self.parent, &mut bounds) } == 0 {
             return;
         }
-        let payload = serde_json::json!({
-            "title":title, "reset":reset, "editing":editing, "allowKind":can_switch,
-            "data": {"format":self.document.format, "rich":self.document.rich, "markdown":self.document.markdown,"images":self.images},
-            "preview": render_markdown(&self.document.markdown)
-        });
-        let _ = self
-            .webview
-            .evaluate_script(&format!("window.noteView({payload})"));
+        let layout = (
+            bounds.right,
+            bounds.bottom,
+            desktop::scale(self.parent, 96),
+            self.editing,
+        );
+        if self.layout != Some(layout) {
+            self.control
+                .layout(self.parent, if self.editing { 200 } else { 76 }, 35, bounds);
+            self.layout = Some(layout);
+        }
     }
 
-    pub fn update(&mut self, width: i32, height: i32, handle: HWND) {
-        let top = desktop::scale(handle, 72);
-        let inset = desktop::scale(handle, 9);
-        let width = (width - inset * 2).max(1);
-        let height = (height - top - inset).max(1);
-        let size = (width, height, top);
-        if self.size != size {
-            let _ = self.webview.set_bounds(Rect {
-                position: PhysicalPosition::new(inset, top).into(),
-                size: PhysicalSize::new(width as u32, height as u32).into(),
-            });
-            self.size = size;
+    pub fn set_editing(&mut self, editing: bool) -> io::Result<()> {
+        if self.editing == editing {
+            return Ok(());
         }
+        self.save()?;
+        self.editing = editing;
+        if self.document.format == Format::Markdown {
+            if let Err(error) = self.render() {
+                self.editing = !editing;
+                self.control.read_only(!self.editing);
+                return Err(error);
+            }
+        } else {
+            self.control.read_only(!editing);
+        }
+        self.update();
+        Ok(())
+    }
+
+    pub fn action(&mut self, action: &str) -> io::Result<()> {
+        if !self.editing {
+            return Ok(());
+        }
+        match action {
+            "rich" => self.switch(Format::Rich)?,
+            "markdown" => self.switch(Format::Markdown)?,
+            "picture" => {
+                if let Some(path) = native::choose_image(self.parent)? {
+                    if fs::metadata(&path)?.len() > ASSET_LIMIT as u64 {
+                        return Err(io::Error::other("图片超出记事容量上限"));
+                    }
+                    self.insert_image(&fs::read(path)?)?;
+                }
+            }
+            "smaller" => self.resize_image(-10)?,
+            "larger" => self.resize_image(10)?,
+            style if self.document.format == Format::Rich => {
+                let style = match style {
+                    "bold" => Style::Bold,
+                    "italic" => Style::Italic,
+                    "strike" => Style::Strike,
+                    "bullet" => Style::Bullet,
+                    _ => return Ok(()),
+                };
+                self.control.toggle(style);
+                if self.control.selection().cpMin != self.control.selection().cpMax
+                    || style == Style::Bullet
+                {
+                    self.modified_at = Some(Instant::now());
+                }
+            }
+            _ => {}
+        }
+        self.control.focus();
+        Ok(())
+    }
+
+    pub fn poll(&mut self) -> io::Result<()> {
+        if self.control.take_paste() && self.editing {
+            if let Some(image) = native::clipboard_image(self.parent) {
+                let bytes = match image {
+                    ClipboardImage::Png(bytes) => bytes,
+                    ClipboardImage::Dib(bytes) => {
+                        let mut decoder = BmpDecoder::new_without_file_header(Cursor::new(bytes))
+                            .map_err(io::Error::other)?;
+                        image::ImageDecoder::set_limits(&mut decoder, image_limits())
+                            .map_err(io::Error::other)?;
+                        png_bytes(DynamicImage::from_decoder(decoder).map_err(io::Error::other)?)?
+                    }
+                };
+                self.insert_image(&bytes)?;
+            } else {
+                self.control.paste_text();
+            }
+        }
+        self.observe();
+        if self
+            .modified_at
+            .is_some_and(|time| time.elapsed() >= AUTOSAVE_DELAY)
+        {
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn save(&mut self) -> io::Result<()> {
-        if !self.dirty {
+        self.observe();
+        if self.modified_at.is_some() {
+            match self.document.format {
+                Format::Rich => {
+                    self.document.rich_rtf = Some(rtf::compact(&self.control.rtf(false)?)?)
+                }
+                Format::Markdown => self.document.markdown = self.control.text(),
+            }
+            self.needs_save = true;
+        }
+        if !self.needs_save {
             return Ok(());
         }
         let bytes = serde_json::to_vec(&self.document).map_err(io::Error::other)?;
@@ -157,261 +207,362 @@ impl Editor {
         }
         fs::create_dir_all(self.path.parent().unwrap())?;
         config::write_atomic(&self.path, &bytes)?;
-        self.dirty = false;
+        self.modified_at = None;
+        self.needs_save = false;
         Ok(())
     }
 
-    pub fn report(&self, message: &str) {
-        let text = serde_json::json!(message);
-        let _ = self
-            .webview
-            .evaluate_script(&format!("window.noteNotice({text})"));
+    fn observe(&mut self) {
+        if self.control.take_modified() && self.editing {
+            self.modified_at = Some(Instant::now());
+        }
     }
 
-    pub fn set_format(&mut self, format: Format) {
-        self.document.format = format;
-        self.dirty = true;
+    fn switch(&mut self, format: Format) -> io::Result<()> {
+        if self.document.format != format {
+            self.save()?;
+            let previous = self.document.format;
+            self.document.format = format;
+            if let Err(error) = self.render() {
+                self.document.format = previous;
+                return Err(error);
+            }
+            self.needs_save = true;
+            self.save()?;
+        }
+        Ok(())
     }
 
-    pub fn set_body(&mut self, format: Format, text: String) {
-        let slot = match format {
-            Format::Rich => &mut self.document.rich,
-            Format::Markdown => &mut self.document.markdown,
+    fn render(&self) -> io::Result<()> {
+        if self.document.format == Format::Markdown && self.editing {
+            self.control.read_only(false);
+            self.control.load_rtf(&rtf::document(""))?;
+            self.control.set_text(&self.document.markdown);
+        } else {
+            let content = match self.document.format {
+                Format::Rich => self
+                    .document
+                    .rich_rtf
+                    .clone()
+                    .unwrap_or_else(|| rtf::legacy(&self.document.rich)),
+                Format::Markdown => rtf::markdown(&self.document.markdown),
+            };
+            self.render_rtf(&content)?;
+        }
+        self.control.read_only(!self.editing);
+        self.control.clear_history();
+        Ok(())
+    }
+
+    fn render_rtf(&self, content: &str) -> io::Result<()> {
+        // Rich Edit drops image descriptions when reading RTF. Insert each asset
+        // through the native image message to preserve its reference.
+        let mut prefix = String::from("WhiteFoxPicture");
+        while content.contains(&prefix) {
+            prefix.push('x');
+        }
+        let mut pictures = Vec::new();
+        let text = rtf::inflate(content, |picture| {
+            let marker = format!("{prefix}{}End", pictures.len());
+            pictures.push((marker.clone(), picture.id.to_owned(), picture.width));
+            Ok(marker)
+        })?;
+        self.control.read_only(false);
+        self.control.load_rtf(&text)?;
+        let mut start = 0;
+        for (marker, id, width) in pictures {
+            let range = self
+                .control
+                .find(start, &marker)
+                .ok_or_else(|| io::Error::other("无法恢复记事图片位置"))?;
+            self.control.select(&range);
+            let picture = rtf::Picture { id: &id, width };
+            match self.read_image(&picture) {
+                Ok(image) => self.show_image(&picture, image)?,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    // Keep the attachment reference even if its file is unavailable.
+                    let placeholder = png_bytes(DynamicImage::new_rgba8(1, 1))?;
+                    self.control
+                        .insert_image(&placeholder, 18, 18, &picture.description())?;
+                }
+                Err(error) => return Err(error),
+            }
+            start = range.cpMin + 1;
+        }
+        self.control.select(&CHARRANGE::default());
+        Ok(())
+    }
+
+    fn read_image(&self, picture: &rtf::Picture<'_>) -> io::Result<DynamicImage> {
+        let path = self.path.with_file_name("images").join(picture.id);
+        if fs::metadata(&path)?.len() > ASSET_LIMIT as u64 {
+            return Err(invalid_image());
+        }
+        let source = fs::read_to_string(path)?;
+        let encoded = source
+            .split_once(";base64,")
+            .filter(|(kind, _)| kind.starts_with("data:image/"))
+            .ok_or_else(invalid_image)?
+            .1;
+        let bytes = BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| invalid_image())?;
+        Ok(decode_image(&bytes)?.0)
+    }
+
+    fn show_image(&self, picture: &rtf::Picture<'_>, image: DynamicImage) -> io::Result<()> {
+        let width = (310 * u32::from(picture.width) / 100).max(1);
+        let height = (320 * u32::from(picture.width) / 100).max(1);
+        let thumbnail = image.thumbnail(width, height);
+        let (width, height) = (thumbnail.width(), thumbnail.height());
+        self.control.insert_image(
+            &png_bytes(thumbnail)?,
+            width,
+            height,
+            &picture.description(),
+        )
+    }
+
+    fn insert_image(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() > ASSET_LIMIT / 4 * 3 - 64 {
+            return Err(io::Error::other("图片超出记事容量上限"));
+        }
+        let (image, format) = decode_image(bytes)?;
+        let kind = match format {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpeg",
+            ImageFormat::WebP => "webp",
+            ImageFormat::Gif => "gif",
+            _ => return Err(invalid_image()),
         };
-        if *slot != text {
-            *slot = text;
-            self.dirty = true;
-        }
-    }
-
-    pub fn insert_image(&mut self, id: String, source: String) -> io::Result<()> {
-        let size: usize = self.images.values().map(String::len).sum();
-        if !valid_image(&source)
-            || !asset_id(&id)
-            || self.images.contains_key(&id)
-            || size + source.len() > DOCUMENT_LIMIT * 3 / 4
-        {
-            return Err(io::Error::other("图片类型或体积超出记事支持范围"));
-        }
+        let id = asset_key(bytes);
         let directory = self.path.with_file_name("images");
-        fs::create_dir_all(&directory)?;
-        config::write_atomic(&directory.join(&id), source.as_bytes())?;
-        self.images.insert(id, source);
+        let path = directory.join(&id);
+        if !path.exists() {
+            let source = format!("data:image/{kind};base64,{}", BASE64_STANDARD.encode(bytes));
+            fs::create_dir_all(&directory)?;
+            let used = fs::read_dir(&directory)?
+                .try_fold(0u64, |total, entry| -> io::Result<u64> {
+                    Ok(total + entry?.metadata()?.len())
+                })?;
+            if used + source.len() as u64 > (DOCUMENT_LIMIT * 3 / 4) as u64 {
+                return Err(io::Error::other("记事图片已达到容量上限"));
+            }
+            config::write_atomic(&path, source.as_bytes())?;
+        }
+        match self.document.format {
+            Format::Rich => self.show_image(
+                &rtf::Picture {
+                    id: &id,
+                    width: 100,
+                },
+                image,
+            )?,
+            Format::Markdown => self
+                .control
+                .replace_text(&format!("![图片](note-image:{id})")),
+        }
+        self.modified_at = Some(Instant::now());
         Ok(())
     }
-}
 
-fn valid_image(source: &str) -> bool {
-    source.len() <= ASSET_LIMIT
-        && [
-            "data:image/png;base64,",
-            "data:image/jpeg;base64,",
-            "data:image/webp;base64,",
-            "data:image/gif;base64,",
-        ]
-        .iter()
-        .any(|prefix| source.starts_with(prefix))
-}
-
-fn load_images(directory: &Path) -> io::Result<HashMap<String, String>> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(err) => return Err(err),
-    };
-    let mut images = HashMap::new();
-    let mut total = 0;
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry
-            .file_name()
-            .into_string()
-            .ok()
-            .filter(|name| asset_id(name))
-        else {
-            continue;
+    fn resize_image(&mut self, delta: i16) -> io::Result<()> {
+        if self.document.format != Format::Rich {
+            return Ok(());
+        }
+        let original = self.control.selection();
+        let ranges = if original.cpMax == original.cpMin {
+            [
+                CHARRANGE {
+                    cpMin: original.cpMin,
+                    cpMax: original.cpMax.saturating_add(1),
+                },
+                CHARRANGE {
+                    cpMin: (original.cpMin - 1).max(0),
+                    cpMax: original.cpMax,
+                },
+            ]
+        } else {
+            [original, original]
         };
-        let metadata = entry.metadata()?;
-        if !metadata.is_file() || metadata.len() > ASSET_LIMIT as u64 {
-            continue;
+        for range in ranges {
+            if range.cpMax - range.cpMin != 1 {
+                continue;
+            }
+            self.control.select(&range);
+            let result = self.control.rtf(true);
+            self.control.select(&original);
+            let selected = result?;
+            if let Some(picture) = rtf::selected_picture(&selected) {
+                let width = (i16::from(picture.width) + delta).clamp(15, 100) as u8;
+                if width == picture.width {
+                    return Ok(());
+                }
+                let picture = rtf::Picture { width, ..picture };
+                let image = self.read_image(&picture)?;
+                self.control.select(&range);
+                let result = self.show_image(&picture, image);
+                self.control.select(&range);
+                result?;
+                self.modified_at = Some(Instant::now());
+                return Ok(());
+            }
         }
-        let source = fs::read_to_string(entry.path())?;
-        if valid_image(&source) && total + source.len() <= DOCUMENT_LIMIT * 3 / 4 {
-            total += source.len();
-            images.insert(name, source);
-        }
+        Err(io::Error::other("请先选中要缩放的图片"))
     }
-    Ok(images)
 }
 
-fn asset_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+fn asset_key(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut id = String::with_capacity(64);
+    for byte in digest.as_ref() {
+        let _ = write!(&mut id, "{byte:02x}");
+    }
+    id
 }
 
-fn render_markdown(source: &str) -> String {
-    let parser = Parser::new_ext(
-        source,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
-    );
-    let safe = parser.map(|event| match event {
-        Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
-        Event::Start(Tag::Link {
-            link_type,
-            title,
-            id,
-            ..
-        }) => Event::Start(Tag::Link {
-            link_type,
-            dest_url: CowStr::Borrowed("#"),
-            title,
-            id,
-        }),
-        Event::Start(Tag::Image {
-            link_type,
-            dest_url,
-            title,
-            id,
-        }) => Event::Start(Tag::Image {
-            link_type,
-            dest_url: if dest_url.strip_prefix("note-image:").is_some_and(asset_id) {
-                dest_url
-            } else {
-                CowStr::Borrowed("")
-            },
-            title,
-            id,
-        }),
-        event => event,
-    });
-    let mut rendered = String::new();
-    html::push_html(&mut rendered, safe);
-    rendered
+fn image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits
+}
+
+fn decode_image(bytes: &[u8]) -> io::Result<(DynamicImage, ImageFormat)> {
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let format = reader
+        .format()
+        .filter(|format| {
+            matches!(
+                format,
+                ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+            )
+        })
+        .ok_or_else(invalid_image)?;
+    reader.limits(image_limits());
+    Ok((reader.decode().map_err(|_| invalid_image())?, format))
+}
+
+fn png_bytes(image: DynamicImage) -> io::Result<Vec<u8>> {
+    let mut output = Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, ImageFormat::Png)
+        .map_err(io::Error::other)?;
+    Ok(output.into_inner())
+}
+
+fn invalid_image() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "无法读取记事图片")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn markdown_preview_renders_formatting_and_limits_active_content() {
-        let html = render_markdown(
-            "**bold** ~~gone~~\n\n![safe](note-image:abc) ![external](https://example.com/image)\n\n<script>test</script>\n\n[bad](javascript:alert)",
-        );
-        assert!(html.contains("<strong>bold</strong>") && html.contains("<del>gone</del>"));
-        assert!(html.contains("note-image:abc") && !html.contains("https://example.com"));
-        assert!(!html.contains("<script>") && !html.contains("javascript:"));
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+
+    struct Host(HWND);
+
+    impl Host {
+        fn new() -> Self {
+            let handle = unsafe {
+                CreateWindowExW(
+                    0,
+                    desktop::wide("STATIC").as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    368,
+                    515,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            assert!(!handle.is_null());
+            Self(handle)
+        }
+    }
+
+    impl Drop for Host {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
     }
 
     #[test]
-    #[ignore = "requires the installed Windows WebView2 runtime"]
-    fn native_editor_receives_rich_edits_and_saves_lossless_assets() {
-        use raw_window_handle::{HandleError, RawWindowHandle, Win32WindowHandle, WindowHandle};
-        use std::{
-            num::NonZeroIsize,
-            ptr::{null, null_mut},
-            time::{Duration, Instant},
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-            TranslateMessage, WS_POPUP,
-        };
-
-        struct Host(HWND);
-        impl HasWindowHandle for Host {
-            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-                let raw = Win32WindowHandle::new(NonZeroIsize::new(self.0 as isize).unwrap());
-                Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(raw)) })
-            }
-        }
-        impl Drop for Host {
-            fn drop(&mut self) {
-                unsafe { DestroyWindow(self.0) };
-            }
-        }
-
-        fn wait_for(
-            editor: &Editor,
-            condition: impl Fn(&EventFromEditor) -> bool,
-        ) -> EventFromEditor {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                unsafe {
-                    let mut message = MSG::default();
-                    while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                        TranslateMessage(&message);
-                        DispatchMessageW(&message);
-                    }
-                }
-                if let Some(event) = editor.events().into_iter().find(&condition) {
-                    return event;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "WebView2 did not return the editor event"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-
-        let handle = unsafe {
-            CreateWindowExW(
-                0,
-                desktop::wide("STATIC").as_ptr(),
-                null(),
-                WS_POPUP,
-                0,
-                0,
-                370,
-                510,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null(),
-            )
-        };
-        assert!(!handle.is_null());
-        let host = Host(handle);
+    fn native_editor_migrates_rich_text_resizes_and_preserves_picture_originals() {
+        let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
-        let mut editor = Editor::open("note".into(), directory.path(), &host).unwrap();
-        wait_for(&editor, |event| matches!(event, EventFromEditor::Ready));
-        editor.ready = true;
-        editor.view("Test", Some("0 0 * * *"), true, true);
-        editor
-            .webview
-            .evaluate_script(
-                r#"
-            rich.innerHTML = 'formatted<img data-asset="sample" data-width="100">';
-            rich.focus();
-            const range = document.createRange();
-            range.selectNodeContents(rich.firstChild);
-            window.getSelection().removeAllRanges();
-            window.getSelection().addRange(range);
-            document.querySelector('[data-command=bold]').click();
-            chooseImage(rich.querySelector('img'));
-            el('resize').value = '35';
-            el('resize').dispatchEvent(new Event('input'));
-        "#,
-            )
-            .unwrap();
-        let EventFromEditor::Body { format, text } = wait_for(
-            &editor,
-            |event| matches!(event, EventFromEditor::Body { text, .. } if text.contains("data-width=\"35\"")),
-        ) else {
-            unreachable!()
-        };
-        assert!(text.contains("<b>formatted</b>") && text.contains("data-width=\"35\""));
-        let source = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aohsAAAAASUVORK5CYII=";
-        editor.insert_image("sample".into(), source.into()).unwrap();
-        editor.set_body(format, text);
-        editor.save().unwrap();
+        let root = directory.path().join("notes").join(asset_key(b"note"));
+        fs::create_dir_all(root.join("images")).unwrap();
+        let image = png_bytes(DynamicImage::new_rgb8(90, 60)).unwrap();
+        let original = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&image));
+        fs::write(root.join("images/img-123"), &original).unwrap();
+        let html = r#"<b>你好</b><img data-asset="img-123" data-width="35">"#;
+        fs::write(
+            root.join("document.json"),
+            serde_json::json!({"rich": html, "markdown": "Markdown 正文"}).to_string(),
+        )
+        .unwrap();
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
+        assert!(editor.control.text().contains("你好"));
+        let rendered = editor.control.rtf(false).unwrap();
         assert_eq!(
-            load_images(&editor.path.with_file_name("images")).unwrap()["sample"],
-            source
+            rtf::selected_picture(&rendered),
+            rtf::Picture::new("img-123", 35),
+            "{rendered}"
         );
-        let saved: Document = config::read_json(&editor.path).unwrap();
-        assert!(saved.rich.contains("data-width=\"35\""));
+        editor.control.select(&CHARRANGE { cpMin: 2, cpMax: 3 });
+        editor.resize_image(-10).unwrap();
+        editor.control.select(&CHARRANGE { cpMin: 0, cpMax: 2 });
+        editor.action("italic").unwrap();
+        editor.save().unwrap();
+        let saved: Document = config::read_json(&root.join("document.json")).unwrap();
+        let native = saved.rich_rtf.unwrap();
+        assert!(
+            native.contains(r"{\*\whitefoximage img-123 25}") && native.contains(r"\b\i"),
+            "{native}"
+        );
+        assert_eq!(saved.rich, html);
+        assert_eq!(
+            fs::read_to_string(root.join("images/img-123")).unwrap(),
+            original
+        );
+        drop(editor);
+        let editor = Editor::open("note".into(), directory.path(), host.0, false).unwrap();
+        assert_eq!(
+            rtf::selected_picture(&editor.control.rtf(false).unwrap()),
+            rtf::Picture::new("img-123", 25)
+        );
+    }
+
+    #[test]
+    fn native_editor_keeps_markdown_source_and_preview_separate() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
+        editor.switch(Format::Markdown).unwrap();
+        const SOURCE: &str = "# 标题\n**粗体**";
+        editor.control.replace_text(SOURCE);
+        editor.set_editing(false).unwrap();
+        let preview = editor.control.text();
+        assert!(
+            preview.contains("标题") && preview.contains("粗体") && !preview.contains("**"),
+            "{preview}"
+        );
+        editor.set_editing(true).unwrap();
+        assert_eq!(editor.control.text(), SOURCE);
     }
 }
