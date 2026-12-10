@@ -179,7 +179,11 @@ impl App {
         self.open_panel(anchor);
         self.sync_note_fields();
         if edit && !self.panel_handle.is_null() {
-            desktop::foreground(self.panel_handle);
+            if let Some(note) = &self.note {
+                note.focus();
+            } else {
+                desktop::foreground(self.panel_handle);
+            }
         }
     }
 

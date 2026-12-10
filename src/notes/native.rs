@@ -14,7 +14,6 @@ use windows::Win32::{
 use windows::core::PCWSTR;
 use windows_sys::Win32::{
     Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RedrawWindow},
     System::{
         DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW},
         LibraryLoader::{GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -56,7 +55,7 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub fn new(parent: HWND) -> io::Result<Self> {
+    pub fn new(owner: HWND) -> io::Result<Self> {
         let library = unsafe {
             LoadLibraryExW(
                 desktop::wide("msftedit.dll").as_ptr(),
@@ -67,22 +66,15 @@ impl Control {
         if library.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // Slint's software renderer presents into the parent HWND. Exclude the
-        // editor's bounds so a parent repaint cannot cover the text or caret.
-        unsafe {
-            let style = GetWindowLongPtrW(parent, GWL_STYLE);
-            SetWindowLongPtrW(parent, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
-        }
         let ole_initialized = unsafe { OleInitialize(None) }.is_ok();
+        // Give the editor its own compositor surface above the Slint panel.
         let handle = unsafe {
             CreateWindowExW(
-                0,
+                WS_EX_TOOLWINDOW,
                 desktop::wide("RICHEDIT50W").as_ptr(),
-                null(),
-                WS_CHILD
-                    | WS_VISIBLE
+                desktop::wide("记事正文").as_ptr(),
+                WS_POPUP
                     | WS_VSCROLL
-                    | WS_TABSTOP
                     | ES_MULTILINE as u32
                     | ES_AUTOVSCROLL as u32
                     | ES_NOHIDESEL as u32
@@ -91,7 +83,7 @@ impl Control {
                 0,
                 1,
                 1,
-                parent,
+                owner,
                 null_mut(),
                 GetModuleHandleW(null()),
                 null(),
@@ -109,7 +101,7 @@ impl Control {
         if unsafe {
             SetWindowSubclass(
                 handle,
-                Some(paste_handler),
+                Some(edit_window_proc),
                 1,
                 (&*control.paste as *const Cell<bool>) as usize,
             )
@@ -127,27 +119,36 @@ impl Control {
         unsafe { SendMessageW(self.handle, message, word, parameter) }
     }
 
-    pub fn layout(&self, parent: HWND, top: i32, bottom: i32, bounds: RECT) {
-        let inset = desktop::scale(parent, 12);
-        let top = desktop::scale(parent, top);
-        let bottom = desktop::scale(parent, bottom);
+    pub fn layout(&self, bounds: RECT) -> bool {
         unsafe {
             SetWindowPos(
                 self.handle,
                 null_mut(),
-                inset,
-                top,
-                (bounds.right - inset * 2).max(1),
-                (bounds.bottom - top - bottom).max(1),
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            RedrawWindow(self.handle, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+            ) != 0
         }
+    }
+
+    pub fn hide(&self) {
+        unsafe {
+            ShowWindow(self.handle, SW_HIDE);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn handle(&self) -> HWND {
+        self.handle
     }
 
     pub fn focus(&self) {
         unsafe {
-            SetFocus(self.handle);
+            if IsWindowVisible(self.handle) != 0 {
+                SetFocus(self.handle);
+            }
         }
     }
 
@@ -388,7 +389,7 @@ unsafe extern "system" fn stream_out(
     0
 }
 
-unsafe extern "system" fn paste_handler(
+unsafe extern "system" fn edit_window_proc(
     window: HWND,
     message: u32,
     word: WPARAM,
@@ -396,6 +397,15 @@ unsafe extern "system" fn paste_handler(
     _: usize,
     data: usize,
 ) -> LRESULT {
+    if message == WM_CLOSE {
+        unsafe {
+            let owner = GetWindow(window, GW_OWNER);
+            if !owner.is_null() {
+                PostMessageW(owner, WM_CLOSE, 0, 0);
+            }
+        }
+        return 0;
+    }
     let shortcut = message == WM_KEYDOWN
         && unsafe {
             (word == VK_V as usize && GetKeyState(VK_CONTROL as i32) < 0)

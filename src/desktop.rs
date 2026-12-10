@@ -285,7 +285,8 @@ unsafe extern "system" fn watch_click(code: i32, message: WPARAM, event: LPARAM)
         let (sidebar, popup) = POPUP_WINDOWS.get();
         // Sidebar actions decide whether to dismiss the current panel or replace it.
         let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
-        if hit != sidebar && hit != popup {
+        let owned_by_popup = !hit.is_null() && unsafe { GetWindow(hit, GW_OWNER) } == popup;
+        if hit != sidebar && hit != popup && !owned_by_popup {
             DISMISS_POPUP.set(true);
         }
     }

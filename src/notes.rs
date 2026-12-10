@@ -15,7 +15,7 @@ use std::{
 use windows::Win32::UI::Controls::RichEdit::CHARRANGE;
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
-    UI::WindowsAndMessaging::GetClientRect,
+    UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible},
 };
 
 const DOCUMENT_LIMIT: usize = 48 * 1024 * 1024;
@@ -49,7 +49,7 @@ pub struct Editor {
     document: Document,
     path: PathBuf,
     editing: bool,
-    layout: Option<(i32, i32, i32, bool)>,
+    layout: Option<[i32; 4]>,
     modified_at: Option<Instant>,
     needs_save: bool,
 }
@@ -65,7 +65,7 @@ impl Editor {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Document::default(),
             Err(error) => return Err(error),
         };
-        let editor = Self {
+        let mut editor = Self {
             id,
             parent,
             control: Control::new(parent)?,
@@ -77,8 +77,9 @@ impl Editor {
             needs_save: false,
         };
         editor.render()?;
+        editor.update();
         if editing {
-            editor.control.focus();
+            editor.focus();
         }
         Ok(editor)
     }
@@ -89,20 +90,45 @@ impl Editor {
 
     pub fn update(&mut self) {
         let mut bounds = RECT::default();
-        if unsafe { GetClientRect(self.parent, &mut bounds) } == 0 {
+        if unsafe {
+            IsWindowVisible(self.parent) == 0 || GetClientRect(self.parent, &mut bounds) == 0
+        } {
+            if self.layout.take().is_some() {
+                self.control.hide();
+            }
             return;
         }
-        let layout = (
-            bounds.right,
-            bounds.bottom,
-            desktop::scale(self.parent, 96),
-            self.editing,
-        );
-        if self.layout != Some(layout) {
-            self.control
-                .layout(self.parent, if self.editing { 200 } else { 76 }, 35, bounds);
+        let Some(origin) = desktop::client_origin(self.parent) else {
+            return;
+        };
+        let inset = desktop::scale(self.parent, 12);
+        let top = desktop::scale(self.parent, if self.editing { 200 } else { 76 });
+        let bottom = desktop::scale(self.parent, 35);
+        let left = origin.x + inset;
+        let top = origin.y + top;
+        let right = origin.x + bounds.right - inset;
+        let bottom = origin.y + bounds.bottom - bottom;
+        if right <= left || bottom <= top {
+            if self.layout.take().is_some() {
+                self.control.hide();
+            }
+            return;
+        }
+        let layout = [left, top, right, bottom];
+        if self.layout != Some(layout)
+            && self.control.layout(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        {
             self.layout = Some(layout);
         }
+    }
+
+    pub fn focus(&self) {
+        self.control.focus();
     }
 
     pub fn set_editing(&mut self, editing: bool) -> io::Result<()> {
@@ -473,7 +499,9 @@ mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GA_ROOT, GW_OWNER, GetAncestor, GetWindow, IsWindow,
+        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        ShowWindow, WS_POPUP,
     };
 
     struct Host(HWND);
@@ -510,6 +538,49 @@ mod tests {
     }
 
     #[test]
+    fn native_editor_tracks_the_panel_position_and_visibility() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        unsafe {
+            SetWindowPos(
+                host.0,
+                null_mut(),
+                -1200,
+                -1200,
+                368,
+                515,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            ShowWindow(host.0, SW_SHOWNOACTIVATE);
+        }
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, false).unwrap();
+        let handle = editor.control.handle();
+        assert_ne!(unsafe { IsWindowVisible(handle) }, 0);
+        let before = desktop::rect(handle).unwrap();
+        unsafe {
+            SetWindowPos(
+                host.0,
+                null_mut(),
+                -1150,
+                -1160,
+                368,
+                515,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+        editor.update();
+        let moved = desktop::rect(handle).unwrap();
+        assert_eq!((moved.left - before.left, moved.top - before.top), (50, 40));
+        unsafe {
+            ShowWindow(host.0, SW_HIDE);
+        }
+        editor.update();
+        assert_eq!(unsafe { IsWindowVisible(handle) }, 0);
+        drop(editor);
+        assert_eq!(unsafe { IsWindow(handle) }, 0);
+    }
+
+    #[test]
     fn native_editor_migrates_rich_text_resizes_and_preserves_picture_originals() {
         let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
@@ -525,9 +596,13 @@ mod tests {
         )
         .unwrap();
         let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
-        assert_ne!(
-            unsafe { GetWindowLongPtrW(host.0, GWL_STYLE) } & WS_CLIPCHILDREN as isize,
-            0
+        assert_eq!(
+            unsafe { GetWindow(editor.control.handle(), GW_OWNER) },
+            host.0
+        );
+        assert_eq!(
+            unsafe { GetAncestor(editor.control.handle(), GA_ROOT) },
+            editor.control.handle()
         );
         assert!(editor.control.text().contains("你好"));
         let rendered = editor.control.rtf(false).unwrap();
