@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 
-export struct LabelRow { title: string, status: string, tone: color, alarm: bool }
+export struct LabelRow { id: string, title: string, status: string, tone: color, alarm: bool, hidden: bool }
 export struct AlarmButtonRow { id: string, label: string }
 export struct ControlRow { id: string, row: int, column: int, text: string, hover: string, button: bool }
 export struct ActionDetails { busy: bool, feedback: string, image: image, has-image: bool }
@@ -38,6 +38,7 @@ component Tap inherits Rectangle {
     out property <bool> hovered: hit.has-hover;
     out property <bool> focused: keys.has-focus;
     callback clicked();
+    callback pointer-action(PointerEvent);
     accessible-role: button;
     accessible-label: root.label;
     accessible-enabled: root.enabled;
@@ -55,19 +56,31 @@ component Tap inherits Rectangle {
     hit := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
+        pointer-event(event) => { root.pointer-action(event); }
         clicked => { keys.focus(); root.clicked(); }
     }
 }
 
 component IconButton inherits Tap {
     in property <string> icon;
+    in property <string> glyph;
+    in property <bool> active;
+    in property <bool> alert;
     width: 34px;
     height: 34px;
     border-radius: 8px;
-    border-width: root.focused ? 1px : 0px;
-    border-color: #77633a;
-    background: root.hovered ? #25252016 : transparent;
-    Text {
+    border-width: root.focused || root.active ? 1px : 0px;
+    border-color: root.active ? #816020 : #77633a;
+    background: root.alert ? #ef8c92 : (root.active ? #f7ce63 : (root.hovered ? #25252016 : transparent));
+    accessible-checkable: root.active;
+    accessible-checked: root.active;
+    if root.glyph != "": Path {
+        x: (parent.width - 17px) / 2; y: (parent.height - 17px) / 2;
+        width: 17px; height: 17px; viewbox-width: 24; viewbox-height: 24;
+        commands: root.glyph; stroke-width: 1.7px; stroke: #30291e;
+        fill: transparent;
+    }
+    if root.glyph == "": Text {
         text: root.icon;
         font-size: 19px;
         color: #252520;
@@ -76,25 +89,26 @@ component IconButton inherits Tap {
     }
 }
 
-component SidebarButton inherits Tap {
-    in property <bool> accent;
-    height: 34px;
-    border-radius: 7px;
-    border-width: 1px;
-    border-color: root.focused ? #77633a : (root.accent ? #ba9951 : #b6b5aa);
-    background: root.accent
-        ? (root.hovered ? #ffdb68 : #ffe38a)
-        : (root.hovered ? #f6f5ee : #e9e8e1);
-    Text {
-        width: parent.width;
-        height: parent.height;
-        text: root.label;
-        font-size: 12px;
-        font-weight: 650;
-        color: #252520;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
+global Glyph {
+    out property <string> menu: "M 4 6 H 20 M 4 12 H 20 M 4 18 H 20";
+    out property <string> eye: "M 2 12 Q 12 0 22 12 Q 12 24 2 12 Z M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12 Z";
+    out property <string> eye-off: "M 3 3 L 21 21 M 7 7 Q 14 4 22 12 Q 20 15 17 17 M 3 12 Q 4 10 6 9 M 8 17 Q 11 19 14 18";
+    out property <string> pin: "M 9 3 H 17 M 10 4 L 9 10 L 5 14 H 19 L 15 10 L 16 4 M 12 14 V 22";
+    out property <string> lock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 V 11 M 12 15 V 18";
+    out property <string> unlock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 M 12 15 V 18";
+    out property <string> plus: "M 12 4 V 20 M 4 12 H 20";
+    out property <string> home: "M 2 11 L 12 3 L 22 11 M 5 10 V 21 H 10 V 15 H 14 V 21 H 19 V 10";
+    out property <string> notes: "M 5 3 H 20 V 21 H 5 Z M 3 7 H 7 M 3 12 H 7 M 3 17 H 7 M 10 8 H 17 M 10 12 H 17 M 10 16 H 15";
+    out property <string> tasks: "M 3 6 L 5 8 L 8 4 M 3 13 L 5 15 L 8 11 M 3 20 L 5 22 L 8 18 M 11 6 H 21 M 11 13 H 21 M 11 20 H 21";
+    out property <string> trash: "M 3 6 H 21 M 8 6 V 3 H 16 V 6 M 6 6 L 7 21 H 17 L 18 6 M 10 10 V 17 M 14 10 V 17";
+    out property <string> settings: "M 3 6 H 21 M 3 12 H 21 M 3 18 H 21 M 8 3 V 9 M 15 9 V 15 M 9 15 V 21";
+    out property <string> edit: "M 5 16 L 4 21 L 9 20 L 21 8 L 16 3 Z M 13 6 L 18 11 M 5 16 L 9 20";
+    out property <string> close: "M 5 5 L 19 19 M 5 19 L 19 5";
+}
+
+component ToolbarIcon inherits IconButton {
+    callback hint(string);
+    changed hovered => { root.hint(self.hovered ? root.label : ""); }
 }
 
 component Hint inherits Rectangle {
@@ -156,25 +170,49 @@ export component Sidebar inherits Window {
     in property <int> selected: -1;
     in property <bool> auto-hide;
     in property <bool> blink;
-    private property <string> row-hint;
-    private property <string> hint: mode.hovered
-        ? (root.auto-hide ? "为左栏预留屏幕空间" : "贴边唤出，离开收起")
-        : root.row-hint;
-    callback open-label(int, length);
+    in property <int> page;
+    in property <bool> show-hidden;
+    in property <bool> pinned;
+    in property <bool> locked;
+    in property <bool> nav-alarm;
+    in property <bool> settings-open;
+    in property <string> dragging-label;
+    private property <string> hint;
+    callback open-label(string, length);
+    callback label-pointer(string, int);
+    callback change-page(int);
+    callback toggle-hidden();
+    callback toggle-lock();
+    callback toggle-pin();
+    callback add-label();
     callback open-settings();
-    callback toggle-mode();
     callback dismiss-panel();
+    callback reveal-last();
+    reveal-last => { labels-view.content-y = min(0px, labels-view.visible-height - labels-view.content-height); }
+
+    function relay-pointer(id: string, event: PointerEvent) {
+        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.label-pointer(id, 0); }
+        if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { root.label-pointer(id, 1); }
+        if event.button == PointerEventButton.right && event.kind == PointerEventKind.up { root.label-pointer(id, 2); }
+        if event.kind == PointerEventKind.cancel { root.label-pointer(id, 3); }
+    }
 
     TouchArea { clicked => { root.dismiss-panel(); } }
-    FoxMark { x: 16px; y: 19px; }
-    Text {
-        x: 58px; y: 19px;
-        height: 32px;
-        text: "白狐标签";
-        color: #22221f;
-        font-size: 17px;
-        font-weight: 750;
-        vertical-alignment: center;
+    FoxMark { x: 12px; y: 19px; }
+    HorizontalLayout {
+        x: 51px; y: 20px; width: parent.width - 61px; height: 30px; spacing: 3px;
+        ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.menu; label: "菜单（备用）"; hint(text) => { root.hint = text; } }
+        ToolbarIcon { width: 27px; height: 30px; glyph: root.show-hidden ? Glyph.eye : Glyph.eye-off;
+            active: root.show-hidden; label: root.show-hidden ? "关闭隐藏标签显示" : "显示隐藏标签";
+            clicked => { root.toggle-hidden(); } hint(text) => { root.hint = text; } }
+        ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.pin; active: root.pinned;
+            label: root.pinned ? "取消侧栏置顶" : "保持侧栏展开"; enabled: root.auto-hide;
+            clicked => { root.toggle-pin(); } hint(text) => { root.hint = text; } }
+        ToolbarIcon { width: 27px; height: 30px; glyph: root.locked ? Glyph.lock : Glyph.unlock; active: root.locked;
+            label: root.locked ? "解锁标签顺序" : "锁定标签顺序"; clicked => { root.toggle-lock(); }
+            hint(text) => { root.hint = text; } }
+        ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.plus; label: "新增标签";
+            clicked => { root.add-label(); } hint(text) => { root.hint = text; } }
     }
     Rectangle {
         x: 16px; y: 66px;
@@ -203,15 +241,12 @@ export component Sidebar inherits Window {
                     height: parent.height;
                     label: row.title + " · " + (row.alarm ? "报警" : row.status);
                     border-radius: 7px;
-                    border-width: row.alarm || tap.focused || root.selected == i ? 1px : 0px;
+                    border-width: root.dragging-label == row.id ? 2px : (row.alarm || tap.focused || root.selected == i ? 1px : 0px);
                     border-color: row.alarm ? #bb2e32 : #9b7837;
                     background: row.alarm ? (root.blink ? #f18183 : #ffcece)
-                        : (tap.hovered || root.selected == i ? #ffdb68 : #ffe38a);
-                    clicked => { root.open-label(i, self.absolute-position.y); }
-                    changed hovered => {
-                        if self.hovered { root.row-hint = row.alarm ? "报警" : row.status; }
-                        else { root.row-hint = ""; }
-                    }
+                        : row.hidden ? #e8ddbd : (tap.hovered || root.selected == i ? #ffdb68 : #ffe38a);
+                    clicked => { root.open-label(row.id, self.absolute-position.y); }
+                    pointer-action(event) => { root.relay-pointer(row.id, event); }
                     Text {
                         x: 11px;
                         width: parent.width - 22px; height: parent.height;
@@ -236,11 +271,8 @@ export component Sidebar inherits Window {
                     }
                     TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.open-label(i, tap.absolute-position.y); }
-                        changed has-hover => {
-                            if self.has-hover { root.row-hint = row.alarm ? "报警" : row.status; }
-                            else { root.row-hint = ""; }
-                        }
+                        clicked => { root.open-label(row.id, tap.absolute-position.y); }
+                        pointer-event(event) => { root.relay-pointer(row.id, event); }
                     }
                 }
             }
@@ -251,18 +283,18 @@ export component Sidebar inherits Window {
         width: parent.width - 32px; height: 1px;
         background: #c6c5bc;
     }
-    mode := SidebarButton {
-        x: 16px; y: parent.height - 45px;
-        width: 104px;
-        label: root.auto-hide ? "固定到左侧" : "自动隐藏";
-        clicked => { root.toggle-mode(); }
-    }
-    SidebarButton {
-        x: parent.width - 88px; y: parent.height - 45px;
-        width: 72px;
-        accent: true;
-        label: "设置";
-        clicked => { root.open-settings(); }
+    HorizontalLayout {
+        x: 15px; y: parent.height - 46px; width: parent.width - 30px; height: 34px; spacing: 4px;
+        ToolbarIcon { glyph: Glyph.home; label: "主页"; active: root.page == 0; alert: root.nav-alarm && root.blink;
+            clicked => { root.change-page(0); } hint(text) => { root.hint = text; } }
+        ToolbarIcon { glyph: Glyph.notes; label: "记事本"; active: root.page == 1;
+            clicked => { root.change-page(1); } hint(text) => { root.hint = text; } }
+        ToolbarIcon { glyph: Glyph.tasks; label: "任务"; active: root.page == 2; alert: root.nav-alarm && root.blink;
+            clicked => { root.change-page(2); } hint(text) => { root.hint = text; } }
+        ToolbarIcon { glyph: Glyph.trash; label: "垃圾箱"; active: root.page == 3;
+            clicked => { root.change-page(3); } hint(text) => { root.hint = text; } }
+        ToolbarIcon { glyph: Glyph.settings; label: "设置"; active: root.settings-open;
+            clicked => { root.open-settings(); } hint(text) => { root.hint = text; } }
     }
     if root.hint != "": Hint {
         x: 16px; y: parent.height - 84px;
@@ -452,6 +484,11 @@ export component Panel inherits Window {
     preferred-width: 368px;
     preferred-height: 454px;
     in property <bool> settings;
+    in property <bool> note;
+    in property <bool> read-only;
+    in property <bool> editing;
+    in property <bool> pinned;
+    in property <string> note-error;
     in property <bool> auto-hide;
     in property <bool> blink;
     in property <string> heading;
@@ -465,6 +502,9 @@ export component Panel inherits Window {
     in property <string> desktop-hint;
     private property <bool> engine-info-hovered;
     callback dismiss();
+    callback toggle-edit();
+    callback toggle-pin();
+    callback begin-drag();
     callback choose-status(int);
     callback run-task(int);
     callback control-click(string, string);
@@ -486,19 +526,40 @@ export component Panel inherits Window {
         background: #ffe28b;
         Text {
             x: 16px;
-            width: parent.width - 70px; height: parent.height;
+            width: parent.width - (root.settings ? 68px : 138px); height: parent.height;
             text: root.settings ? "设置" : root.heading;
             color: #26231b; font-size: 19px; font-weight: 720;
             vertical-alignment: center;
             overflow: elide;
         }
-        IconButton {
+        TouchArea {
+            width: parent.width - (root.settings ? 48px : 124px);
+            height: parent.height;
+            mouse-cursor: move;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left { root.begin-drag(); }
+            }
+        }
+        if !root.settings: ToolbarIcon {
+            x: parent.width - 118px; y: 14px;
+            glyph: Glyph.edit; label: root.editing ? "查看记事" : "编辑";
+            active: root.editing; enabled: !root.read-only; clicked => { root.toggle-edit(); }
+            hint(text) => { root.header-hint = text; }
+        }
+        if !root.settings: ToolbarIcon {
+            x: parent.width - 81px; y: 14px;
+            glyph: Glyph.pin; label: root.pinned ? "取消详情置顶" : "置顶详情";
+            active: root.pinned; clicked => { root.toggle-pin(); }
+            hint(text) => { root.header-hint = text; }
+        }
+        ToolbarIcon {
             x: parent.width - 45px; y: 14px;
-            icon: "×"; label: "关闭";
+            glyph: Glyph.close; label: "关闭";
             clicked => { root.dismiss(); }
+            hint(text) => { root.header-hint = text; }
         }
     }
-    ScrollView {
+    if !root.note: ScrollView {
         x: 10px; y: 74px;
         width: parent.width - 20px; height: max(0px, parent.height - 84px);
         content-width: self.width;
@@ -510,8 +571,8 @@ export component Panel inherits Window {
             padding-bottom: 12px;
             spacing: 9px;
             if root.settings: ActionRow {
-                title: "自动隐藏";
-                accessory: root.auto-hide ? "开启" : "关闭";
+                title: root.auto-hide ? "固定到左侧" : "自动隐藏";
+                accessory: root.auto-hide ? "自动隐藏" : "固定在左侧";
                 accessory-color: root.auto-hide ? #327557 : #70695b;
                 clicked => { root.toggle-mode(); }
             }
@@ -537,7 +598,7 @@ export component Panel inherits Window {
                     label: status.title;
                     tone: status.tone;
                     selected: index == root.status-index;
-                    enabled: !root.status-update-running;
+                    enabled: !root.status-update-running && !root.read-only;
                     clicked => { root.choose-status(index); }
                 }
             }
@@ -553,7 +614,7 @@ export component Panel inherits Window {
                             : (task.running ? (task.plugin ? task.state : "运行中")
                                 : (task.state == "" ? "运行" : task.state + " · 重跑"));
                         accessory-color: task.alarm ? #6e1a20 : task.tone;
-                        enabled: !task.running;
+                        enabled: !task.running && !root.read-only;
                         clicked => { root.run-task(i); }
                     }
                     if task.has-result: IconButton {
@@ -565,7 +626,7 @@ export component Panel inherits Window {
                     items: task.controls;
                     rows: task.control-rows;
                     columns: task.control-columns;
-                    busy: task.control-result.busy;
+                    busy: task.control-result.busy || root.read-only;
                     clicked(id) => { root.control-click(task.id, id); }
                 }
                 if task.control-result.has-image || task.control-result.feedback != "": ButtonDetails {
@@ -583,7 +644,7 @@ export component Panel inherits Window {
                         spacing: 6px;
                         for button in task.buttons: AlarmButton {
                             label: button.label;
-                            enabled: !task.alarm-result.busy;
+                            enabled: !task.alarm-result.busy && !root.read-only;
                             clicked => { root.alarm-click(task.id, task.alarm-id, button.id); }
                         }
                     }
@@ -613,6 +674,14 @@ export component Panel inherits Window {
                 }
             }
         }
+    }
+    private property <string> header-hint;
+    if root.header-hint != "": Hint {
+        x: parent.width - 126px; y: 45px; width: 115px; height: 23px; text: root.header-hint;
+    }
+    if root.note && root.note-error != "": Text {
+        x: 12px; y: 78px; width: parent.width - 24px; text: root.note-error;
+        color:#903428; wrap:word-wrap;
     }
     if root.settings && root.engine-info-hovered && root.desktop-hint != "": Hint {
         x: 16px; y: parent.height - 63px;

@@ -10,6 +10,9 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    pub fn expression(&self) -> &str {
+        &self.expression
+    }
     pub fn daily() -> Option<Self> {
         Some(Self {
             expression: MIDNIGHT.into(),

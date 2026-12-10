@@ -1,6 +1,6 @@
 [package]
 name = "white-fox-note"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.95"
 description = "A Windows desktop sidebar for task labels and preset commands"
@@ -8,9 +8,10 @@ license = "MIT"
 repository = "https://github.com/mx-mixed/white-fox-note"
 
 [dependencies]
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 croner = { version = "5.0", default-features = false, features = ["chrono"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 raw-window-handle = "0.6"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
@@ -19,7 +20,8 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "bac
 tempfile = "3"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 url = "2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Security", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [build-dependencies]
 slint-build = "=1.19.1"

@@ -76,11 +76,21 @@ pub struct Label {
     pub description: String,
     #[serde(default)]
     pub status: Status,
+    #[serde(default, rename = "type")]
+    pub kind: LabelKind,
     #[serde(default)]
     pub tasks: Vec<Task>,
     pub complete_when: Option<CompletionRule>,
     #[serde(default = "reset::Schedule::daily")]
     pub reset_cron: Option<reset::Schedule>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelKind {
+    #[default]
+    Task,
+    Note,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +252,7 @@ impl Task {
 #[serde(default)]
 pub struct Preferences {
     pub auto_hide: bool,
+    pub labels: crate::labels::Presentation,
     pub statuses: HashMap<String, Status>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     task_completions: HashMap<String, HashMap<String, String>>,
@@ -371,7 +382,29 @@ impl Config {
 
     pub fn load(path: &Path) -> io::Result<Self> {
         let config: Self = read_json(path)?;
-        if let Some(variables) = &config.variables {
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn edit_labels(
+        path: &Path,
+        edit: impl FnOnce(&mut Vec<serde_json::Value>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut raw: serde_json::Value = read_json(path)?;
+        let labels = raw
+            .get_mut("labels")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| io::Error::other("labels 必须是数组"))?;
+        edit(labels)?;
+        let bytes = serde_json::to_vec_pretty(&raw).map_err(io::Error::other)?;
+        let config: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        config.validate()?;
+        write_atomic(path, &bytes)?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        if let Some(variables) = &self.variables {
             for (name, command) in variables {
                 if !is_variable_name(name) {
                     return Err(io::Error::new(
@@ -383,9 +416,17 @@ impl Config {
             }
         }
         let mut labels = HashSet::new();
-        for label in &config.labels {
+        for label in &self.labels {
             check_id(&mut labels, &label.id)?;
             check_text(&label.title, "标签标题")?;
+            if label.kind == LabelKind::Note
+                && (!label.tasks.is_empty() || label.complete_when.is_some())
+            {
+                return Err(io::Error::other(format!(
+                    "记事标签 {} 不能包含任务",
+                    label.id
+                )));
+            }
             let mut tasks = HashSet::new();
             for task in &label.tasks {
                 check_id(&mut tasks, &task.id)?;
@@ -409,7 +450,7 @@ impl Config {
             }
             label.validate_completion_rule(&tasks)?;
         }
-        Ok(config)
+        Ok(())
     }
 }
 
@@ -454,6 +495,35 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn editing_note_metadata_preserves_other_labels_and_validates_before_writing() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("labels.json");
+        let first = json!({"variables":{},"labels":[
+            {"id":"note","title":"New","type":"note"},
+            {"id":"task","title":"Check","reset_cron":"0 12 * * *",
+                "tasks":[{"id":"run","title":"Run","program":"cmd.exe"}]}
+        ]});
+        fs::write(&path, first.to_string()).unwrap();
+        let edited = Config::edit_labels(&path, |labels| {
+            labels[0]["title"] = json!("Saved note");
+            labels[0]["reset_cron"] = json!("0 5 * * MON-FRI");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(edited.label("note").unwrap().title, "Saved note");
+        let saved: serde_json::Value = read_json(&path).unwrap();
+        assert_eq!(saved["labels"][1], first["labels"][1]);
+        assert!(
+            Config::edit_labels(&path, |labels| {
+                labels[0]["reset_cron"] = json!("not a cron");
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(read_json::<serde_json::Value>(&path).unwrap(), saved);
+    }
 
     #[test]
     fn reset_periods_are_independent_and_catch_up_once_after_restart() {

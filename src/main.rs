@@ -4,9 +4,13 @@ mod alarm;
 mod config;
 mod desktop;
 mod engine;
+mod labels;
+mod manager;
+mod notes;
 mod plugin;
 mod reset;
 mod tasks;
+mod tray;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use config::{Config, Preferences, Status, Task};
@@ -18,8 +22,8 @@ use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
     path::PathBuf,
-    process::Command,
     ptr::null_mut,
+    sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -31,6 +35,7 @@ use windows_sys::Win32::{
 slint::include_modules!();
 
 type TaskKey = (String, String);
+type TaskResult = (TaskKey, Task, tasks::ResultView);
 enum TaskState {
     Running { current_period: bool },
     Finished(tasks::ResultView),
@@ -43,6 +48,7 @@ struct App {
     config: Config,
     prefs: Preferences,
     results: HashMap<TaskKey, (Task, TaskState)>,
+    task_events: (Sender<TaskResult>, Receiver<TaskResult>),
     plugins: HashMap<TaskKey, plugin::Run>,
     effects: alarm::Effects,
     clock: Instant,
@@ -55,25 +61,38 @@ struct App {
     click_away: Option<ClickAway>,
     bar: Option<Bar>,
     engine: Engine,
+    workspace: manager::Workspace,
+    note: Option<notes::Editor>,
+    tray: Option<tray::Tray>,
 }
 
 impl App {
     fn dismiss_outside_click(&mut self) {
-        if self
+        let dismissed = self
             .click_away
             .as_ref()
-            .is_some_and(ClickAway::take_dismissal)
+            .is_some_and(ClickAway::take_dismissal);
+        if dismissed
+            && !self.workspace.panel_pin
+            && !self.note.as_ref().is_some_and(|note| note.dialog_open)
         {
             self.close_panel();
         }
     }
 
     fn tick(&mut self) {
+        self.poll_note();
         self.dismiss_outside_click();
         self.check_scheduled_resets();
+        let finished: Vec<_> = self.task_events.1.try_iter().take(64).collect();
+        for (key, task, outcome) in finished {
+            self.finish_task(key, task, outcome);
+        }
         self.tick_plugins();
         let panel_height = if self.panel.get_settings() {
             358
+        } else if self.panel.get_note() {
+            515
         } else {
             let description_height = if self.panel.get_description().is_empty() {
                 0
@@ -110,6 +129,7 @@ impl App {
         if self.bar.is_none() {
             self.bar = desktop::hwnd(self.sidebar.window()).map(Bar::new);
         }
+        self.drag_panel();
         let Some(bar) = &mut self.bar else { return };
         if self.panel_open
             && self.panel_handle.is_null()
@@ -121,7 +141,9 @@ impl App {
         }
         let panel = (self.panel_open && !self.panel_handle.is_null()).then_some(self.panel_handle);
         let auto_hide = self.prefs.auto_hide;
-        let hidden = match bar.update(auto_hide, panel) {
+        let keep_open = self.workspace.keep_sidebar()
+            || self.note.as_ref().is_some_and(|note| note.dialog_open);
+        let hidden = match bar.update(auto_hide, panel, keep_open) {
             Ok(hidden) => hidden,
             Err(err) => {
                 self.panel
@@ -129,7 +151,9 @@ impl App {
                 return;
             }
         };
-        if let Some(handle) = panel.filter(|_| !hidden) {
+        if let Some(handle) = panel
+            .filter(|_| !self.workspace.panel_detached && (!hidden || self.workspace.panel_pin))
+        {
             let _ = bar.position_panel(handle, self.panel_anchor, panel_height);
         }
         self.panel.set_desktop_hint(
@@ -137,9 +161,11 @@ impl App {
                 .update(&self.directory, bar.device(), !auto_hide)
                 .into(),
         );
-        if hidden && self.panel_open {
+        if hidden && self.panel_open && !self.workspace.panel_pin {
             self.close_panel();
         }
+        self.sync_note();
+        self.update_tray();
     }
 
     fn check_scheduled_resets(&mut self) {
@@ -151,11 +177,19 @@ impl App {
 
     fn reset_labels_at<Tz: TimeZone>(&mut self, now: &DateTime<Tz>) {
         self.checked_reset_minute = Some(now.timestamp().div_euclid(60));
+        let day_changed = self
+            .workspace
+            .day
+            .replace(now.date_naive())
+            .is_some_and(|day| day != now.date_naive());
         let (changed, reset) = self.prefs.apply_scheduled_resets(&self.config, now);
         if changed {
             self.save_preferences();
         }
         if reset.is_empty() {
+            if day_changed {
+                self.refresh();
+            }
             return;
         }
         self.results.retain(|(label_id, _), (_, state)| {
@@ -223,7 +257,9 @@ impl App {
                     }
                 }
             }
-            if let (Some(alarm), Some(options)) = (&run.alarm, &run.task.plugin) {
+            if !self.prefs.labels.trash.contains(label_id)
+                && let (Some(alarm), Some(options)) = (&run.alarm, &run.task.plugin)
+            {
                 flags.0 |= options.alarm.screen_glow;
                 flags.1 |= options.alarm.sound
                     && now.saturating_duration_since(alarm.raised_at)
@@ -250,29 +286,14 @@ impl App {
         }
     }
 
-    fn open_label(&mut self, index: i32, anchor: f32) {
-        self.dismiss_outside_click();
-        let Some(label) = self.config.labels.get(index as usize) else {
-            return;
-        };
-        if self.panel_open && self.selected.as_ref() == Some(&label.id) {
-            self.close_panel();
-            return;
-        }
-        self.panel.set_tasks(model(Vec::new()));
-        self.selected = Some(label.id.clone());
-        self.shown_result = None;
-        self.panel.set_settings(false);
-        self.refresh();
-        self.open_panel(Some(anchor));
-    }
-
     fn open_settings(&mut self) {
         self.dismiss_outside_click();
         if self.panel_open && self.panel.get_settings() {
             self.close_panel();
             return;
         }
+        self.close_note();
+        self.workspace.reset_panel();
         self.selected = None;
         self.shown_result = None;
         self.panel.set_settings(true);
@@ -286,6 +307,7 @@ impl App {
             self.panel_open = self.panel.show().is_ok();
         }
         if self.panel_open {
+            self.sidebar.set_settings_open(self.panel.get_settings());
             self.tick();
         }
     }
@@ -294,6 +316,8 @@ impl App {
         if !self.panel_open {
             return;
         }
+        self.close_note();
+        self.workspace.reset_panel();
         self.click_away.take();
         let _ = self.panel.hide();
         self.panel_open = false;
@@ -305,16 +329,25 @@ impl App {
     }
 
     fn refresh(&self) {
+        let today = Local::now().date_naive();
         let rows = self
-            .config
+            .prefs
             .labels
-            .iter()
+            .ordered(&self.config.labels)
+            .into_iter()
+            .filter(|label| {
+                self.prefs
+                    .labels
+                    .contains(self.workspace.page, label, today)
+            })
             .map(|label| {
                 let status = self.status(&label.id, label.status);
                 LabelRow {
+                    id: label.id.as_str().into(),
                     title: label.title.as_str().into(),
                     status: status.name().into(),
                     tone: status.color(),
+                    hidden: self.prefs.labels.hidden(&label.id, today),
                     alarm: self.plugins.iter().any(|((id, _), run)| {
                         id == &label.id
                             && run.alarm.is_some()
@@ -327,22 +360,48 @@ impl App {
                 }
             })
             .collect::<Vec<_>>();
-        self.sidebar.set_labels(model(rows));
+        self.sidebar.set_selected(
+            rows.iter()
+                .position(|row| self.selected.as_deref() == Some(row.id.as_str()))
+                .map_or(-1, |index| index as i32),
+        );
+        self.sidebar
+            .set_labels(sync_model(self.sidebar.get_labels(), rows));
         self.sidebar.set_auto_hide(self.prefs.auto_hide);
+        self.sidebar.set_page(self.workspace.page.index());
+        self.sidebar.set_show_hidden(self.prefs.labels.show_hidden);
+        self.sidebar.set_locked(self.prefs.labels.locked);
+        self.sidebar
+            .set_pinned(self.workspace.sidebar_pin && self.prefs.auto_hide);
+        self.sidebar
+            .set_settings_open(self.panel.get_settings() && self.panel_open);
+        self.sidebar.set_nav_alarm(
+            matches!(
+                self.workspace.page,
+                labels::Page::Notes | labels::Page::Trash
+            ) && self.plugins.iter().any(|((id, _), run)| {
+                !self.prefs.labels.trash.contains(id)
+                    && self.config.label(id).is_some()
+                    && run.alarm.is_some()
+            }),
+        );
         self.panel.set_auto_hide(self.prefs.auto_hide);
+        self.panel.set_pinned(self.workspace.panel_pin);
+        self.panel.set_editing(self.workspace.editing);
         let selected = self
-            .config
-            .labels
-            .iter()
-            .enumerate()
-            .find(|(_, label)| self.selected.as_ref() == Some(&label.id));
-        let Some((index, label)) = selected else {
-            self.sidebar.set_selected(-1);
+            .selected
+            .as_deref()
+            .and_then(|id| self.config.label(id));
+        let Some(label) = selected else {
+            self.panel.set_note(false);
+            self.panel.set_read_only(false);
             self.panel.set_tasks(model(Vec::new()));
             self.panel.set_output("".into());
             return;
         };
-        self.sidebar.set_selected(index as i32);
+        self.panel.set_note(label.kind == config::LabelKind::Note);
+        self.panel
+            .set_read_only(self.prefs.labels.trash.contains(&label.id));
         let status = self.status(&label.id, label.status);
         self.panel.set_heading(label.title.as_str().into());
         self.panel
@@ -524,6 +583,9 @@ impl App {
         let Some((key, task)) = self.task(index) else {
             return;
         };
+        if self.prefs.labels.trash.contains(&key.0) {
+            return;
+        }
         if matches!(self.results.get(&key), Some((_, TaskState::Running { .. }))) {
             return;
         }
@@ -561,18 +623,17 @@ impl App {
         }
         let directory = self.directory.clone();
         let variables = self.config.variables.clone();
+        let completed = self.task_events.0.clone();
         std::thread::spawn(move || {
             tasks::execute(&task, variables.as_ref(), &directory, |outcome| {
-                let task = task.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    with_app(|app| app.finish_task(key, task, outcome))
-                });
+                let _ = completed.send((key, task.clone(), outcome));
             });
         });
     }
 
     fn alarm_click(&mut self, task_id: &str, alarm_id: &str, button_id: &str) {
         if let Some(label_id) = &self.selected
+            && !self.prefs.labels.trash.contains(label_id)
             && let Some(run) = self
                 .plugins
                 .get_mut(&(label_id.clone(), task_id.to_owned()))
@@ -584,6 +645,7 @@ impl App {
 
     fn control_click(&mut self, task_id: &str, control_id: &str) {
         if let Some(label_id) = &self.selected
+            && !self.prefs.labels.trash.contains(label_id)
             && let Some(run) = self
                 .plugins
                 .get_mut(&(label_id.clone(), task_id.to_owned()))
@@ -732,8 +794,11 @@ fn sync_model<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>)
 thread_local! { static APP: RefCell<Option<App>> = const { RefCell::new(None) }; }
 
 fn with_app(action: impl FnOnce(&mut App)) {
-    APP.with_borrow_mut(|app| {
-        if let Some(app) = app {
+    APP.with(|slot| {
+        // The native menu and WebView2 can pump messages during a callback.
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(app) = slot.as_mut()
+        {
             action(app);
         }
     });
@@ -742,6 +807,7 @@ fn with_app(action: impl FnOnce(&mut App)) {
 fn toggle_mode() {
     with_app(|app| {
         app.prefs.auto_hide = !app.prefs.auto_hide;
+        app.workspace.sidebar_pin = false;
         app.save_preferences();
         app.refresh();
         app.tick();
@@ -827,19 +893,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .collect(),
     ));
     panel.set_notice(notice.into());
-    sidebar.on_open_label(|index, anchor| with_app(|app| app.open_label(index, anchor)));
+    sidebar.on_open_label(|id, anchor| with_app(|app| app.open_label(&id, anchor)));
+    sidebar.on_label_pointer(|id, event| with_app(|app| app.label_pointer(&id, event)));
+    sidebar.on_change_page(|page| with_app(|app| app.select_page(page)));
+    sidebar.on_toggle_hidden(|| with_app(App::toggle_hidden_labels));
+    sidebar.on_toggle_lock(|| with_app(App::toggle_label_lock));
+    sidebar.on_toggle_pin(|| with_app(App::toggle_sidebar_pin));
+    sidebar.on_add_label(|| with_app(App::add_label));
     sidebar.on_open_settings(|| with_app(App::open_settings));
     sidebar.on_dismiss_panel(|| with_app(App::close_panel));
-    sidebar.on_toggle_mode(|| {
-        with_app(App::close_panel);
-        toggle_mode();
-    });
     sidebar.window().on_close_requested(|| {
         let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::KeepWindowShown
     });
     panel.on_toggle_mode(toggle_mode);
     panel.on_dismiss(|| with_app(App::close_panel));
+    panel.on_toggle_edit(|| with_app(App::toggle_edit));
+    panel.on_toggle_pin(|| with_app(App::toggle_panel_pin));
+    panel.on_begin_drag(|| with_app(App::begin_panel_drag));
     panel.window().on_close_requested(|| {
         with_app(App::close_panel);
         slint::CloseRequestResponse::KeepWindowShown
@@ -851,6 +922,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         with_app(|app| {
             app.check_scheduled_resets();
             if let Some(id) = app.selected.clone()
+                && !app.prefs.labels.trash.contains(&id)
                 && !app.status_update_running(&id)
                 && let Some(status) = Status::ALL.get(index as usize)
             {
@@ -878,16 +950,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     });
-    panel.on_edit_config(|| {
-        with_app(|app| {
-            if let Err(err) = Command::new("notepad.exe")
-                .arg(app.directory.join("labels.json"))
-                .spawn()
-            {
-                app.panel.set_notice(format!("无法打开配置：{err}").into());
-            }
-        })
-    });
+    panel.on_edit_config(|| with_app(App::edit_config));
     panel.on_reload_config(|| with_app(App::reload));
     sidebar.show()?;
     let mut app = App {
@@ -897,6 +960,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         config,
         prefs,
         results: HashMap::new(),
+        task_events: mpsc::channel(),
         plugins: HashMap::new(),
         effects: alarm::Effects::default(),
         clock: Instant::now(),
@@ -909,6 +973,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         click_away: None,
         bar: None,
         engine: Engine::new(),
+        workspace: manager::Workspace::default(),
+        note: None,
+        tray: None,
     };
     app.check_scheduled_resets();
     app.refresh();
@@ -921,6 +988,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     timer.stop();
     // Release the AppBar while its HWND still exists.
     with_app(|app| {
+        app.close_note();
+        app.tray.take();
         app.bar.take();
     });
     APP.set(None);
@@ -954,6 +1023,7 @@ mod tests {
             config: serde_json::from_value(settings).unwrap(),
             prefs: Preferences::default(),
             results: HashMap::new(),
+            task_events: mpsc::channel(),
             plugins: HashMap::new(),
             effects: alarm::Effects::default(),
             clock: Instant::now(),
@@ -966,6 +1036,9 @@ mod tests {
             click_away: None,
             bar: None,
             engine: Engine::new(),
+            workspace: manager::Workspace::default(),
+            note: None,
+            tray: None,
         }
     }
 

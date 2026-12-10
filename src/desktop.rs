@@ -77,6 +77,26 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+pub fn cursor() -> Option<POINT> {
+    let mut point = POINT::default();
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
+pub fn left_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) }) < 0
+}
+
+pub fn foreground(handle: HWND) {
+    unsafe { SetForegroundWindow(handle) };
+}
+
+pub fn detach_window(handle: HWND) {
+    if !handle.is_null() {
+        unsafe { SetWindowLongPtrW(handle, GWLP_HWNDPARENT, 0) };
+    }
+}
+
 thread_local! {
     static POPUP_WINDOWS: Cell<(HWND, HWND)> = const { Cell::new((null_mut(), null_mut())) };
     static DISMISS_POPUP: Cell<bool> = const { Cell::new(false) };
@@ -194,7 +214,12 @@ impl Bar {
         self.device.as_deref()
     }
 
-    pub fn update(&mut self, auto_hide: bool, panel: Option<HWND>) -> io::Result<bool> {
+    pub fn update(
+        &mut self,
+        auto_hide: bool,
+        panel: Option<HWND>,
+        keep_open: bool,
+    ) -> io::Result<bool> {
         let info = monitor()?;
         let area = info.monitorInfo.rcWork;
         let screen = info.monitorInfo.rcMonitor;
@@ -258,7 +283,7 @@ impl Bar {
             }
         }
 
-        if !auto_hide {
+        if !auto_hide || keep_open {
             self.set_visible(true);
             self.edge_since = None;
             self.left_since = None;
@@ -301,7 +326,7 @@ impl Bar {
         } else {
             self.edge_since = None;
         }
-        Ok(false)
+        Ok(!self.visible)
     }
 
     pub fn position_panel(
