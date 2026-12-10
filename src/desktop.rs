@@ -3,13 +3,18 @@ use std::{
     cell::Cell,
     io,
     mem::size_of,
-    ptr::null_mut,
+    ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::Gdi::{
+        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+        ClientToScreen, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromPoint,
+        SelectObject,
+    },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForWindow,
@@ -80,6 +85,141 @@ pub fn wide(text: &str) -> Vec<u16> {
 pub fn cursor() -> Option<POINT> {
     let mut point = POINT::default();
     (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
+}
+
+pub fn client_origin(handle: HWND) -> Option<POINT> {
+    let mut point = POINT::default();
+    (unsafe { ClientToScreen(handle, &mut point) } != 0).then_some(point)
+}
+
+/// A click-through surface that can be moved without repainting its bitmap.
+pub struct LayeredWindow {
+    handle: HWND,
+    position: POINT,
+}
+
+impl LayeredWindow {
+    pub fn new(bounds: &RECT, paint: impl FnOnce(&mut [u32])) -> Option<Self> {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let handle = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                bounds.left,
+                bounds.top,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        if handle.is_null() {
+            return None;
+        }
+        let window = Self {
+            handle,
+            position: POINT {
+                x: bounds.left,
+                y: bounds.top,
+            },
+        };
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        if dc.is_null() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0) };
+        if bitmap.is_null() {
+            unsafe { DeleteDC(dc) };
+            return None;
+        }
+        paint(unsafe {
+            std::slice::from_raw_parts_mut(pixels.cast(), width as usize * height as usize)
+        });
+        let ok = unsafe {
+            let previous = SelectObject(dc, bitmap);
+            let painted = UpdateLayeredWindow(
+                handle,
+                null_mut(),
+                &window.position,
+                &SIZE {
+                    cx: width,
+                    cy: height,
+                },
+                dc,
+                &POINT::default(),
+                0,
+                &BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                },
+                ULW_ALPHA,
+            ) != 0;
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            painted
+                && SetWindowPos(
+                    handle,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                ) != 0
+        };
+        ok.then_some(window)
+    }
+
+    pub fn move_to(&mut self, position: POINT) {
+        if (self.position.x, self.position.y) == (position.x, position.y) {
+            return;
+        }
+        let moved = unsafe {
+            SetWindowPos(
+                self.handle,
+                null_mut(),
+                position.x,
+                position.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+            )
+        } != 0;
+        if moved {
+            self.position = position;
+        }
+    }
+}
+
+impl Drop for LayeredWindow {
+    fn drop(&mut self) {
+        unsafe { DestroyWindow(self.handle) };
+    }
 }
 
 pub fn left_down() -> bool {

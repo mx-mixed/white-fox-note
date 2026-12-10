@@ -1,5 +1,5 @@
 use crate::{
-    App, Status,
+    App, LabelPreview, Status,
     config::{Config, LabelKind},
     desktop,
     labels::{Hidden, Page},
@@ -9,7 +9,7 @@ use crate::{
 };
 use chrono::{Local, NaiveDate};
 use serde_json::{Value, json};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model, PhysicalSize, Timer, TimerMode, platform::WindowEvent};
 use std::{
     io,
     time::{Duration, Instant},
@@ -30,14 +30,69 @@ pub struct Workspace {
     reveal_until: Option<Instant>,
     label_press: Option<(String, Instant)>,
     label_drag: Option<LabelDrag>,
+    label_drag_timer: Timer,
     armed_label: Option<String>,
     panel_drag: Option<(POINT, RECT)>,
 }
 
 struct LabelDrag {
     id: String,
-    origin: i32,
+    origin: POINT,
+    card: RECT,
     double_press: bool,
+    preview: Option<desktop::LayeredWindow>,
+}
+
+const DRAG_THRESHOLD: f32 = 4.0;
+
+fn insertion_slot(y: f32, height: f32, spacing: f32, count: usize) -> usize {
+    (((y - height / 2.0) / (height + spacing)).floor() as i32 + 1).clamp(0, count as i32) as usize
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::insertion_slot;
+
+    #[test]
+    fn insertion_slots_follow_row_centers_as_the_list_scrolls() {
+        let slot = |pointer: f32, scroll: f32| insertion_slot(pointer + scroll, 49.0, 9.0, 5);
+        assert_eq!(slot(0.0, 0.0), 0);
+        assert_eq!(slot(24.0, 0.0), 0);
+        assert_eq!(slot(25.0, 0.0), 1);
+        assert_eq!(slot(81.0, 0.0), 1);
+        assert_eq!(slot(83.0, 0.0), 2);
+        assert_eq!(slot(25.0, 116.0), 3);
+        assert_eq!(slot(300.0, 116.0), 5);
+    }
+}
+
+fn label_preview(
+    row: crate::LabelRow,
+    blink: bool,
+    scale: f32,
+    bounds: RECT,
+) -> Option<desktop::LayeredWindow> {
+    let preview = LabelPreview::new().ok()?;
+    preview.set_label_data(row);
+    preview.set_blink(blink);
+    let window = preview.window();
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    window.set_size(PhysicalSize::new(
+        (bounds.right - bounds.left).try_into().ok()?,
+        (bounds.bottom - bounds.top).try_into().ok()?,
+    ));
+    let snapshot = window.take_snapshot().ok()?;
+    desktop::LayeredWindow::new(&bounds, |dest| {
+        for (output, pixel) in dest.iter_mut().zip(snapshot.as_slice()) {
+            // UpdateLayeredWindow blends premultiplied BGRA.
+            let alpha = u32::from(pixel.a);
+            let channel = |value| (u32::from(value) * alpha + 127) / 255;
+            *output =
+                alpha << 24 | channel(pixel.r) << 16 | channel(pixel.g) << 8 | channel(pixel.b);
+        }
+    })
 }
 
 impl Workspace {
@@ -78,6 +133,7 @@ impl App {
             return;
         };
         if self.workspace.page != page || self.panel.get_settings() {
+            self.cancel_label_drag();
             self.close_panel();
             self.workspace.page = page;
             self.refresh();
@@ -128,6 +184,7 @@ impl App {
     }
 
     pub(super) fn toggle_hidden_labels(&mut self) {
+        self.cancel_label_drag();
         self.prefs.labels.show_hidden = !self.prefs.labels.show_hidden;
         if self
             .selected
@@ -142,9 +199,7 @@ impl App {
 
     pub(super) fn toggle_label_lock(&mut self) {
         self.prefs.labels.locked = !self.prefs.labels.locked;
-        self.workspace.label_drag = None;
-        self.workspace.armed_label = None;
-        self.sidebar.set_dragging_label("".into());
+        self.cancel_label_drag();
         self.save_preferences();
         self.refresh();
     }
@@ -170,10 +225,6 @@ impl App {
     }
 
     pub(super) fn drag_panel(&mut self) {
-        if self.workspace.label_drag.is_some() && !desktop::left_down() {
-            self.workspace.label_drag = None;
-            self.sidebar.set_dragging_label("".into());
-        }
         let Some((origin, rect)) = self.workspace.panel_drag else {
             return;
         };
@@ -206,68 +257,203 @@ impl App {
         );
     }
 
-    pub(super) fn label_pointer(&mut self, id: &str, action: i32) {
-        if action == 2 {
-            self.label_menu(id);
-            return;
-        }
+    pub(super) fn label_press(&mut self, id: &str, x: f32, y: f32, width: f32) {
         if self.prefs.labels.locked || self.workspace.page == Page::Trash {
             return;
         }
+        let now = Instant::now();
+        let previous = self.workspace.label_press.replace((id.into(), now));
+        let limit = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+        let double_press = previous
+            .is_some_and(|(previous, at)| previous == id && now.duration_since(at) <= limit);
+        let armed = self.workspace.armed_label.take().as_deref() == Some(id);
+        if !(double_press || armed) {
+            return;
+        }
+        let Some(origin) = desktop::cursor() else {
+            return;
+        };
+        let Some(client) = desktop::hwnd(self.sidebar.window()).and_then(desktop::client_origin)
+        else {
+            return;
+        };
+        let scale = self.sidebar.window().scale_factor();
+        let pixel = |dip: f32| (dip * scale).round() as i32;
+        self.workspace.label_drag = Some(LabelDrag {
+            id: id.into(),
+            origin,
+            double_press,
+            preview: None,
+            card: RECT {
+                left: client.x + pixel(x),
+                top: client.y + pixel(y),
+                right: client.x + pixel(x + width),
+                bottom: client.y + pixel(y + self.sidebar.get_label_height()),
+            },
+        });
+        self.workspace.label_press = None;
+        self.sidebar.set_drag_source(id.into());
+        self.workspace.label_drag_timer.start(
+            TimerMode::Repeated,
+            Duration::from_millis(16),
+            || {
+                super::with_app(App::track_label_drag);
+            },
+        );
+    }
+
+    pub(super) fn label_pointer(&mut self, id: &str, action: i32) {
+        if action == 2 {
+            self.cancel_label_drag();
+            self.label_menu(id);
+            return;
+        }
+        if self
+            .workspace
+            .label_drag
+            .as_ref()
+            .is_none_or(|drag| drag.id != id)
+        {
+            return;
+        }
         match action {
-            0 => {
-                let now = Instant::now();
-                let previous = self.workspace.label_press.replace((id.into(), now));
-                let limit = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
-                let double_press = previous.is_some_and(|(previous, at)| {
-                    previous == id && now.duration_since(at) <= limit
-                });
-                let armed = self.workspace.armed_label.take().as_deref() == Some(id);
-                if (double_press || armed)
-                    && let Some(point) = desktop::cursor()
-                {
-                    self.workspace.label_drag = Some(LabelDrag {
-                        id: id.into(),
-                        origin: point.y,
-                        double_press,
-                    });
-                    self.workspace.label_press = None;
-                    self.sidebar.set_dragging_label(id.into());
-                }
-            }
-            1 => {
-                let Some(drag) = self.workspace.label_drag.take() else {
-                    return;
-                };
-                self.sidebar.set_dragging_label("".into());
-                let Some(point) = desktop::cursor() else {
-                    return;
-                };
-                let rows = self.visible_label_ids();
-                let Some(from) = rows.iter().position(|row| *row == drag.id) else {
-                    return;
-                };
-                let Some(bar) = &self.bar else { return };
-                let row_height = desktop::scale(bar.handle(), 58);
-                let distance = (point.y - drag.origin) as f32 / row_height as f32;
-                let index =
-                    (from as isize + distance.round() as isize).clamp(0, rows.len() as isize - 1);
-                if index as usize != from {
-                    self.prefs
-                        .labels
-                        .reorder(&self.config.labels, &drag.id, &rows[index as usize]);
-                    self.save_preferences();
-                    self.refresh();
-                } else if drag.double_press && (point.y - drag.origin).abs() < 4 {
-                    self.workspace.armed_label = Some(drag.id);
-                }
-            }
-            3 => {
-                self.workspace.label_drag = None;
-                self.sidebar.set_dragging_label("".into());
-            }
+            1 => self.finish_label_drag(),
+            // Slint can cancel a TouchArea when the pointer leaves the sidebar.
+            // Keep tracking the actual held button until release.
+            3 if !desktop::left_down() => self.finish_label_drag(),
+            4 => self.move_label_drag(false),
             _ => {}
         }
+    }
+
+    fn track_label_drag(&mut self) {
+        if desktop::left_down() {
+            self.move_label_drag(true);
+        } else {
+            self.finish_label_drag();
+        }
+    }
+
+    fn move_label_drag(&mut self, scroll: bool) {
+        let Some(drag) = &mut self.workspace.label_drag else {
+            return;
+        };
+        let Some(cursor) = desktop::cursor() else {
+            return;
+        };
+        let (dx, dy) = (cursor.x - drag.origin.x, cursor.y - drag.origin.y);
+        let scale = self.sidebar.window().scale_factor();
+        let position = POINT {
+            x: drag.card.left + dx,
+            y: drag.card.top + dy,
+        };
+        if let Some(preview) = &mut drag.preview {
+            preview.move_to(position);
+        } else {
+            if (dx.abs().max(dy.abs()) as f32) < DRAG_THRESHOLD * scale {
+                return;
+            }
+            let Some(row) = self
+                .sidebar
+                .get_labels()
+                .iter()
+                .find(|row| row.id.as_str() == drag.id)
+            else {
+                self.cancel_label_drag();
+                return;
+            };
+            let preview = label_preview(
+                row,
+                self.sidebar.get_blink(),
+                scale,
+                RECT {
+                    left: position.x,
+                    top: position.y,
+                    right: drag.card.right + dx,
+                    bottom: drag.card.bottom + dy,
+                },
+            );
+            let Some(preview) = preview else { return };
+            drag.preview = Some(preview);
+            self.sidebar.set_dragging_label(drag.id.as_str().into());
+        }
+        let slot = self
+            .label_slot(cursor, scroll)
+            .map_or(-1, |slot| slot as i32);
+        self.sidebar.set_drop_slot(slot);
+    }
+
+    fn label_slot(&self, point: POINT, scroll: bool) -> Option<usize> {
+        let client = desktop::hwnd(self.sidebar.window()).and_then(desktop::client_origin)?;
+        let scale = self.sidebar.window().scale_factor();
+        let x = (point.x - client.x) as f32 / scale - self.sidebar.get_list_x();
+        let y = (point.y - client.y) as f32 / scale - self.sidebar.get_list_y();
+        let height = self.sidebar.get_list_height();
+        if x < 0.0 || x >= self.sidebar.get_list_width() || y < 0.0 || y >= height {
+            return None;
+        }
+        if scroll {
+            let edge = 28.0_f32.min(height / 3.0);
+            let distance = (edge - y).max(0.0) - (y - height + edge).max(0.0);
+            if distance != 0.0 {
+                self.sidebar.invoke_scroll_labels(distance * 0.23);
+            }
+        }
+        Some(insertion_slot(
+            y - self.sidebar.get_list_offset(),
+            self.sidebar.get_label_height(),
+            self.sidebar.get_label_spacing(),
+            self.sidebar.get_labels().row_count(),
+        ))
+    }
+
+    fn finish_label_drag(&mut self) {
+        let Some(drag) = self.workspace.label_drag.take() else {
+            return;
+        };
+        self.cancel_label_drag();
+        let Some(point) = desktop::cursor() else {
+            return;
+        };
+        if drag.preview.is_none() {
+            let distance = (point.x - drag.origin.x)
+                .abs()
+                .max((point.y - drag.origin.y).abs());
+            if drag.double_press
+                && (distance as f32) < DRAG_THRESHOLD * self.sidebar.window().scale_factor()
+            {
+                self.workspace.armed_label = Some(drag.id);
+            }
+            return;
+        }
+        drop(drag.preview);
+        let Some(slot) = self.label_slot(point, false) else {
+            return;
+        };
+        let rows = self.sidebar.get_labels();
+        let Some(from) = rows.iter().position(|row| row.id.as_str() == drag.id) else {
+            return;
+        };
+        let target = if slot > from { slot - 1 } else { slot };
+        if target != from
+            && let Some(target) = rows.row_data(target)
+        {
+            self.prefs
+                .labels
+                .reorder(&self.config.labels, &drag.id, target.id.as_str());
+            self.save_preferences();
+            self.refresh();
+        }
+    }
+
+    pub(super) fn cancel_label_drag(&mut self) {
+        self.workspace.label_drag = None;
+        self.workspace.label_press = None;
+        self.workspace.armed_label = None;
+        self.workspace.label_drag_timer.stop();
+        self.sidebar.set_drag_source("".into());
+        self.sidebar.set_dragging_label("".into());
+        self.sidebar.set_drop_slot(-1);
     }
 
     fn label_menu(&mut self, id: &str) {

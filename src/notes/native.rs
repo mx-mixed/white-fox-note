@@ -14,6 +14,7 @@ use windows::Win32::{
 use windows::core::PCWSTR;
 use windows_sys::Win32::{
     Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RedrawWindow},
     System::{
         DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW},
         LibraryLoader::{GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -65,6 +66,12 @@ impl Control {
         };
         if library.is_null() {
             return Err(io::Error::last_os_error());
+        }
+        // Slint's software renderer presents into the parent HWND. Exclude the
+        // editor's bounds so a parent repaint cannot cover the text or caret.
+        unsafe {
+            let style = GetWindowLongPtrW(parent, GWL_STYLE);
+            SetWindowLongPtrW(parent, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
         }
         let ole_initialized = unsafe { OleInitialize(None) }.is_ok();
         let handle = unsafe {
@@ -134,6 +141,7 @@ impl Control {
                 (bounds.bottom - top - bottom).max(1),
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
+            RedrawWindow(self.handle, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
         }
     }
 

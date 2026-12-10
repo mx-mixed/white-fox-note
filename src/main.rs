@@ -708,6 +708,7 @@ impl App {
     }
 
     fn reload(&mut self) {
+        self.cancel_label_drag();
         self.check_scheduled_resets();
         match Config::load(&self.directory.join("labels.json")) {
             Ok(config) => {
@@ -890,6 +891,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ));
     panel.set_notice(notice.into());
     sidebar.on_open_label(|id, anchor| with_app(|app| app.open_label(&id, anchor)));
+    sidebar.on_label_press(|id, x, y, width| with_app(|app| app.label_press(&id, x, y, width)));
     sidebar.on_label_pointer(|id, event| with_app(|app| app.label_pointer(&id, event)));
     sidebar.on_change_page(|page| with_app(|app| app.select_page(page)));
     sidebar.on_toggle_hidden(|| with_app(App::toggle_hidden_labels));
@@ -1040,6 +1042,51 @@ mod tests {
             note: None,
             tray: None,
         }
+    }
+
+    #[test]
+    fn label_drag_preview_and_insertion_line_render_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = test_app(
+            directory.path(),
+            serde_json::json!({"labels": [
+                {"id":"one", "title":"First label"},
+                {"id":"two", "title":"Second label"}
+            ]}),
+        );
+        app.refresh();
+        app.sidebar.show().unwrap();
+        app.sidebar
+            .window()
+            .set_size(slint::PhysicalSize::new(216, 600));
+        let row = app.sidebar.get_labels().row_data(0).unwrap();
+        let preview = LabelPreview::new().unwrap();
+        preview.set_label_data(row.clone());
+        preview.window().set_size(slint::PhysicalSize::new(178, 49));
+        let pixels = preview.window().take_snapshot().unwrap();
+        let pixel_at = |x: usize, y: usize| pixels.as_slice()[y * 178 + x];
+        assert_eq!(pixel_at(2, 0).a, 0);
+        let face = pixel_at(140, 9);
+        assert_eq!((face.r, face.g, face.b, face.a), (255, 219, 104, 255));
+        assert_eq!(pixel_at(172, 22).a, 255);
+
+        app.sidebar.set_dragging_label(row.id);
+        app.sidebar.set_drop_slot(2);
+        let line_present = || {
+            app.sidebar
+                .window()
+                .take_snapshot()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .filter(|pixel| (pixel.r, pixel.g, pixel.b) == (145, 103, 28))
+                .take(30)
+                .count()
+                == 30
+        };
+        assert!(line_present());
+        app.sidebar.set_drop_slot(-1);
+        assert!(!line_present());
     }
 
     #[test]

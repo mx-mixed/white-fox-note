@@ -77,6 +77,9 @@ impl Editor {
             needs_save: false,
         };
         editor.render()?;
+        if editing {
+            editor.control.focus();
+        }
         Ok(editor)
     }
 
@@ -118,6 +121,9 @@ impl Editor {
             self.control.read_only(!editing);
         }
         self.update();
+        if editing {
+            self.control.focus();
+        }
         Ok(())
     }
 
@@ -466,7 +472,9 @@ fn invalid_image() -> io::Error {
 mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GWL_STYLE, GetWindowLongPtrW, WS_CLIPCHILDREN, WS_POPUP,
+    };
 
     struct Host(HWND);
 
@@ -517,6 +525,10 @@ mod tests {
         )
         .unwrap();
         let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
+        assert_ne!(
+            unsafe { GetWindowLongPtrW(host.0, GWL_STYLE) } & WS_CLIPCHILDREN as isize,
+            0
+        );
         assert!(editor.control.text().contains("你好"));
         let rendered = editor.control.rtf(false).unwrap();
         assert_eq!(

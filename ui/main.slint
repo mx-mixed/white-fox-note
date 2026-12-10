@@ -158,6 +158,51 @@ component StatusButton inherits Tap {
     }
 }
 
+component LabelFace inherits Rectangle {
+    in property <LabelRow> label-data;
+    in property <bool> blink;
+    in property <bool> highlighted;
+    in property <bool> outlined;
+    Rectangle {
+        width: parent.width - 20px; height: parent.height;
+        border-radius: 7px;
+        border-width: root.label-data.alarm || root.outlined ? 1px : 0px;
+        border-color: root.label-data.alarm ? #bb2e32 : #9b7837;
+        background: root.label-data.alarm ? (root.blink ? #f18183 : #ffcece)
+            : root.label-data.hidden ? #e8ddbd : (root.highlighted ? #ffdb68 : #ffe38a);
+        Text {
+            x: 11px;
+            width: parent.width - 22px; height: parent.height;
+            text: root.label-data.title;
+            color: #21211d; font-size: 14px; font-weight: 650;
+            overflow: elide; vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        x: parent.width - 12px;
+        width: 12px; height: parent.height;
+        border-radius: 4px; background: #c7c6bd;
+        Rectangle {
+            x: 2px; y: 2px;
+            width: 8px; height: parent.height - 4px;
+            border-radius: 3px;
+            background: root.label-data.alarm ? (root.blink ? #bf202c : #df7376) : root.label-data.tone;
+        }
+    }
+}
+
+export component LabelPreview inherits Window {
+    // Rendered into the Windows drag overlay without opening a Slint window.
+    default-font-family: "Microsoft YaHei UI";
+    background: transparent;
+    in property <LabelRow> label-data;
+    in property <bool> blink;
+    LabelFace {
+        width: parent.width; height: parent.height;
+        label-data: root.label-data; blink: root.blink; highlighted: true; outlined: true;
+    }
+}
+
 export component Sidebar inherits Window {
     title: "白狐标签";
     no-frame: true;
@@ -176,10 +221,21 @@ export component Sidebar inherits Window {
     in property <bool> locked;
     in property <bool> nav-alarm;
     in property <bool> settings-open;
+    in property <string> drag-source;
     in property <string> dragging-label;
+    in property <int> drop-slot: -1;
+    out property <length> list-x: labels-view.x;
+    out property <length> list-y: labels-view.y;
+    out property <length> list-width: labels-view.visible-width;
+    out property <length> list-height: labels-view.visible-height;
+    out property <length> list-offset: labels-view.content-y;
+    out property <length> label-height: 49px;
+    out property <length> label-spacing: 9px;
     private property <string> hint;
     callback open-label(string, length);
+    callback label-press(string, length, length, length);
     callback label-pointer(string, int);
+    callback scroll-labels(length);
     callback change-page(int);
     callback toggle-hidden();
     callback toggle-lock();
@@ -188,14 +244,12 @@ export component Sidebar inherits Window {
     callback open-settings();
     callback dismiss-panel();
     callback reveal-last();
-    reveal-last => { labels-view.content-y = min(0px, labels-view.visible-height - labels-view.content-height); }
-
-    function relay-pointer(id: string, event: PointerEvent) {
-        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.label-pointer(id, 0); }
-        if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { root.label-pointer(id, 1); }
-        if event.button == PointerEventButton.right && event.kind == PointerEventKind.up { root.label-pointer(id, 2); }
-        if event.kind == PointerEventKind.cancel { root.label-pointer(id, 3); }
+    reveal-last => { root.scroll-labels(-labels-view.content-height); }
+    scroll-labels(delta) => {
+        labels-view.content-y = clamp(labels-view.content-y + delta,
+            min(0px, labels-view.visible-height - labels-view.content-height), 0px);
     }
+
 
     TouchArea { clicked => { root.dismiss-panel(); } }
     FoxMark { x: 12px; y: 19px; }
@@ -223,7 +277,7 @@ export component Sidebar inherits Window {
         x: 10px; y: 100px;
         width: parent.width - 20px; height: max(0px, parent.height - 184px);
         content-width: self.width;
-        content-height: max(self.visible-height, label-list.preferred-height);
+        content-height: max(self.visible-height, label-list.preferred-height + 3px);
         TouchArea {
             width: labels-view.content-width;
             height: labels-view.content-height;
@@ -233,49 +287,43 @@ export component Sidebar inherits Window {
             alignment: start;
             padding-left: 6px;
             padding-right: 12px;
-            spacing: 9px;
+            spacing: root.label-spacing;
             for row[i] in root.labels: track := Rectangle {
-                height: 49px;
+                height: root.label-height;
                 tap := Tap {
-                    width: parent.width - 20px;
+                    width: parent.width;
                     height: parent.height;
                     label: row.title + " · " + (row.alarm ? "报警" : row.status);
-                    border-radius: 7px;
-                    border-width: root.dragging-label == row.id ? 2px : (row.alarm || tap.focused || root.selected == i ? 1px : 0px);
-                    border-color: row.alarm ? #bb2e32 : #9b7837;
-                    background: row.alarm ? (root.blink ? #f18183 : #ffcece)
-                        : row.hidden ? #e8ddbd : (tap.hovered || root.selected == i ? #ffdb68 : #ffe38a);
                     clicked => { root.open-label(row.id, self.absolute-position.y); }
-                    pointer-action(event) => { root.relay-pointer(row.id, event); }
-                    Text {
-                        x: 11px;
-                        width: parent.width - 22px; height: parent.height;
-                        text: row.title;
-                        color: #21211d;
-                        font-size: 14px;
-                        font-weight: 650;
-                        overflow: elide;
-                        vertical-alignment: center;
+                    pointer-action(event) => {
+                        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                            root.label-press(row.id, self.absolute-position.x, self.absolute-position.y, self.width);
+                        }
+                        if event.button == PointerEventButton.left && event.kind == PointerEventKind.up { root.label-pointer(row.id, 1); }
+                        if event.button == PointerEventButton.right && event.kind == PointerEventKind.up { root.label-pointer(row.id, 2); }
+                        if event.kind == PointerEventKind.cancel { root.label-pointer(row.id, 3); }
+                        if event.kind == PointerEventKind.move && root.drag-source == row.id { root.label-pointer(row.id, 4); }
                     }
-                }
-                slot := Rectangle {
-                    x: parent.width - 12px;
-                    width: 12px; height: parent.height;
-                    border-radius: 4px;
-                    background: #c7c6bd;
-                    Rectangle {
-                        x: 2px; y: 2px;
-                        width: 8px; height: parent.height - 4px;
-                        border-radius: 3px;
-                        background: row.alarm ? (root.blink ? #bf202c : #df7376) : row.tone;
+                    if root.dragging-label == row.id: Rectangle {
+                        width: parent.width - 20px; height: parent.height;
+                        border-radius: 7px; border-width: 1px; border-color: #bcb5a2;
+                        background: #d2cec0;
                     }
-                    TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.open-label(row.id, tap.absolute-position.y); }
-                        pointer-event(event) => { root.relay-pointer(row.id, event); }
+                    if root.dragging-label != row.id: LabelFace {
+                        width: parent.width; height: parent.height;
+                        label-data: row; blink: root.blink;
+                        highlighted: tap.hovered || root.selected == i;
+                        outlined: tap.focused || root.selected == i;
                     }
                 }
             }
+        }
+        if root.drop-slot >= 0: Rectangle {
+            x: 6px;
+            y: clamp(root.drop-slot * (root.label-height + root.label-spacing)
+                - (root.label-spacing + self.height) / 2, 0px, labels-view.content-height - self.height);
+            width: min(label-list.width, labels-view.visible-width) - 18px; height: 3px;
+            border-radius: 1px; background: #91671c;
         }
     }
     Rectangle {

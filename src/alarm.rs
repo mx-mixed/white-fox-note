@@ -1,21 +1,9 @@
-use crate::desktop;
-use std::{
-    ffi::c_void,
-    ptr::{null, null_mut},
-};
+use crate::desktop::LayeredWindow;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT, SIZE},
-    Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-        CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-        EnumDisplayMonitors, HDC, HMONITOR, SelectObject,
-    },
+    Foundation::{LPARAM, RECT},
+    Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
     Media::Audio::{PlaySoundW, SND_ASYNC, SND_LOOP, SND_MEMORY, SND_NODEFAULT},
-    UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
-        ULW_ALPHA, UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TRANSPARENT, WS_POPUP,
-    },
 };
 
 #[derive(Default)]
@@ -41,7 +29,7 @@ impl Effects {
 
 struct Glow {
     monitors: Vec<RECT>,
-    windows: Vec<GlowWindow>,
+    windows: Vec<LayeredWindow>,
 }
 
 impl Glow {
@@ -70,7 +58,18 @@ impl Glow {
             .map(coordinates)
             .eq(self.monitors.iter().map(coordinates))
         {
-            self.windows = monitors.iter().filter_map(GlowWindow::new).collect();
+            self.windows = monitors
+                .iter()
+                .filter_map(|rect| {
+                    LayeredWindow::new(rect, |pixels| {
+                        paint_border(
+                            pixels,
+                            (rect.right - rect.left) as usize,
+                            (rect.bottom - rect.top) as usize,
+                        )
+                    })
+                })
+                .collect();
             self.monitors = monitors;
         }
     }
@@ -84,116 +83,6 @@ unsafe extern "system" fn collect_monitor(
 ) -> i32 {
     unsafe { (*(monitors as *mut Vec<RECT>)).push(*rect) };
     1
-}
-
-struct GlowWindow(HWND);
-
-impl GlowWindow {
-    fn new(rect: &RECT) -> Option<Self> {
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-                desktop::wide("STATIC").as_ptr(),
-                null(),
-                WS_POPUP,
-                rect.left,
-                rect.top,
-                width,
-                height,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null(),
-            )
-        };
-        if hwnd.is_null() {
-            return None;
-        }
-        let window = Self(hwnd);
-        window.paint(rect, width, height).then_some(window)
-    }
-
-    fn paint(&self, rect: &RECT, width: i32, height: i32) -> bool {
-        let dc = unsafe { CreateCompatibleDC(null_mut()) };
-        if dc.is_null() {
-            return false;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels: *mut c_void = null_mut();
-        let bitmap =
-            unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0) };
-        if bitmap.is_null() {
-            unsafe { DeleteDC(dc) };
-            return false;
-        }
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(pixels.cast(), width as usize * height as usize)
-        };
-        paint_border(pixels, width as usize, height as usize);
-        let success = unsafe {
-            let previous = SelectObject(dc, bitmap);
-            let painted = UpdateLayeredWindow(
-                self.0,
-                null_mut(),
-                &POINT {
-                    x: rect.left,
-                    y: rect.top,
-                },
-                &SIZE {
-                    cx: width,
-                    cy: height,
-                },
-                dc,
-                &POINT { x: 0, y: 0 },
-                0,
-                &BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                },
-                ULW_ALPHA,
-            ) != 0;
-            SelectObject(dc, previous);
-            DeleteObject(bitmap);
-            DeleteDC(dc);
-            painted
-                && SetWindowPos(
-                    self.0,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    width,
-                    height,
-                    SWP_NOACTIVATE
-                        | SWP_SHOWWINDOW
-                        | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
-                ) != 0
-        };
-        success
-    }
-}
-
-impl Drop for GlowWindow {
-    fn drop(&mut self) {
-        unsafe { DestroyWindow(self.0) };
-    }
 }
 
 fn paint_border(pixels: &mut [u32], width: usize, height: usize) {
