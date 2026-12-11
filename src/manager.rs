@@ -1,6 +1,8 @@
+mod task_editor;
+
 use crate::{
     App, LabelPreview, Status,
-    config::{Config, LabelKind},
+    config::{Config, LabelColor, LabelKind},
     desktop,
     labels::{Hidden, Page},
     model,
@@ -26,6 +28,8 @@ pub struct Workspace {
     pub panel_pin: bool,
     pub panel_detached: bool,
     pub editing: bool,
+    task_being_edited: Option<String>,
+    cron_draft: Vec<String>,
     pub day: Option<NaiveDate>,
     reveal_until: Option<Instant>,
     label_press: Option<(String, Instant)>,
@@ -96,6 +100,10 @@ fn label_preview(
 }
 
 impl Workspace {
+    pub fn panel_pinned(&self) -> bool {
+        self.panel_pin || self.editing
+    }
+
     pub fn keep_sidebar(&self) -> bool {
         self.sidebar_pin
             || self.label_drag.is_some()
@@ -108,6 +116,8 @@ impl Workspace {
         self.panel_pin = false;
         self.panel_detached = false;
         self.editing = false;
+        self.task_being_edited = None;
+        self.cron_draft.clear();
         self.panel_drag = None;
     }
 }
@@ -151,7 +161,7 @@ impl App {
         }
         self.dismiss_outside_click();
         if self.panel_open && self.selected.as_deref() == Some(id) {
-            if self.workspace.panel_pin {
+            if self.workspace.panel_pinned() {
                 desktop::foreground(self.panel_handle);
             } else {
                 self.close_panel();
@@ -165,24 +175,30 @@ impl App {
         if self.config.label(id).is_none() {
             return;
         }
-        if self.selected.as_deref() != Some(id) {
+        let same = self.panel_open && self.selected.as_deref() == Some(id);
+        if same && edit {
+            self.set_editing(true);
+            return;
+        }
+        if !same {
             self.close_note();
             self.workspace.reset_panel();
             self.panel.set_tasks(model(Vec::new()));
         }
         self.workspace.editing = edit;
         self.panel.set_note_error("".into());
+        self.panel.set_note_link_entry(false);
+        self.panel.set_task_form_open(false);
         self.selected = Some(id.into());
         self.shown_result = None;
         self.panel.set_settings(false);
         self.refresh();
         self.open_panel(anchor);
-        self.sync_note_fields();
+        self.sync_editor_fields();
         if edit && !self.panel_handle.is_null() {
+            desktop::foreground(self.panel_handle);
             if let Some(note) = &self.note {
                 note.focus();
-            } else {
-                desktop::foreground(self.panel_handle);
             }
         }
     }
@@ -216,9 +232,12 @@ impl App {
     }
 
     pub(super) fn toggle_panel_pin(&mut self) {
+        if self.workspace.editing {
+            return;
+        }
         self.workspace.panel_pin = !self.workspace.panel_pin;
+        self.sync_panel_owner();
         if self.workspace.panel_pin {
-            desktop::detach_window(self.panel_handle);
             desktop::foreground(self.panel_handle);
         }
         self.refresh();
@@ -243,9 +262,9 @@ impl App {
         if dx.abs().max(dy.abs()) < 4 {
             return;
         }
-        if !self.workspace.panel_pin {
+        if !self.workspace.panel_pinned() {
             self.workspace.panel_pin = true;
-            desktop::detach_window(self.panel_handle);
+            self.sync_panel_owner();
             self.refresh();
         }
         self.workspace.panel_detached = true;
@@ -461,9 +480,9 @@ impl App {
     }
 
     fn label_menu(&mut self, id: &str) {
-        let Some(label) = self.config.label(id) else {
+        if self.config.label(id).is_none() {
             return;
-        };
+        }
         let Some(owner) = desktop::hwnd(self.sidebar.window()) else {
             return;
         };
@@ -479,13 +498,11 @@ impl App {
             menu.separator();
             menu.item(4, "删除");
         }
-        let kind = label.kind;
         let choice = menu.choose(owner);
         if let Some(watcher) = &self.click_away {
             watcher.take_dismissal();
         }
         match choice {
-            1 if kind == LabelKind::Task => self.edit_config(),
             1 => self.select_label(id, None, true),
             2 if hidden => {
                 self.prefs.labels.hidden.remove(id);
@@ -550,20 +567,17 @@ impl App {
     }
 
     pub(super) fn toggle_edit(&mut self) {
+        self.set_editing(!self.workspace.editing);
+    }
+
+    fn set_editing(&mut self, editing: bool) {
         let Some(id) = self.selected.clone() else {
             return;
         };
         if self.prefs.labels.trash.contains(&id) {
             return;
         }
-        if self
-            .config
-            .label(&id)
-            .is_some_and(|label| label.kind == LabelKind::Task)
-        {
-            self.edit_config();
-        } else {
-            let editing = !self.workspace.editing;
+        if editing != self.workspace.editing {
             if let Some(note) = &mut self.note
                 && let Err(error) = note.set_editing(editing)
             {
@@ -571,9 +585,31 @@ impl App {
                 return;
             }
             self.workspace.editing = editing;
+            self.workspace.task_being_edited = None;
+            self.panel.set_task_form_open(false);
+            self.panel.set_note_link_entry(false);
             self.panel.set_note_error("".into());
-            self.sync_note_fields();
+            self.sync_panel_owner();
+            self.sync_editor_fields();
             self.refresh();
+            self.tick();
+        }
+        if editing {
+            desktop::foreground(self.panel_handle);
+            if let Some(note) = &self.note {
+                note.focus();
+            }
+        }
+    }
+
+    pub(super) fn sync_panel_owner(&self) {
+        if self.panel_handle.is_null() {
+            return;
+        }
+        if self.workspace.panel_pinned() {
+            desktop::detach_window(self.panel_handle);
+        } else if let Some(bar) = &self.bar {
+            desktop::tool_window(self.panel_handle, bar.handle());
         }
     }
 
@@ -599,6 +635,7 @@ impl App {
                 Ok(note) => {
                     self.panel
                         .set_note_markdown(note.format() == Format::Markdown);
+                    self.panel.set_markdown_mode(note.markdown_mode());
                     self.note = Some(note);
                 }
                 Err(err) => self
@@ -611,21 +648,16 @@ impl App {
         }
     }
 
-    fn sync_note_fields(&self) {
+    fn sync_editor_fields(&mut self) {
         if let Some(label) = self
             .selected
             .as_deref()
             .and_then(|id| self.config.label(id))
-            && label.kind == LabelKind::Note
         {
             self.panel.set_note_title(label.title.clone().into());
-            self.panel.set_note_cron(
-                label
-                    .reset_cron
-                    .as_ref()
-                    .map_or("", |plan| plan.expression())
-                    .into(),
-            );
+            if self.workspace.editing && label.kind == LabelKind::Task {
+                self.load_task_settings();
+            }
         }
     }
 
@@ -637,36 +669,35 @@ impl App {
         }
     }
 
-    fn editable_note_id(&self) -> Option<String> {
+    fn editable_label_id(&self) -> Option<String> {
         let id = self.selected.as_ref()?;
-        (self.workspace.editing && self.panel.get_note() && !self.prefs.labels.trash.contains(id))
-            .then(|| id.clone())
+        (self.workspace.editing && !self.prefs.labels.trash.contains(id)).then(|| id.clone())
     }
 
     pub(super) fn note_edit_title(&mut self, title: &str) {
-        if let Some(id) = self.editable_note_id()
+        if let Some(id) = self.editable_label_id()
             && !title.trim().is_empty()
             && title.chars().count() <= 120
         {
             let result = self.edit_label_property(&id, "title", json!(title));
+            if result.is_ok() {
+                self.panel.set_note_title(title.into());
+            }
             self.note_result(result);
         }
     }
 
-    pub(super) fn note_edit_cron(&mut self, value: &str) {
-        if let Some(id) = self.editable_note_id() {
-            let value = if value.trim().is_empty() {
-                Value::Null
-            } else {
-                json!(value.trim())
-            };
-            let result = self.edit_label_property(&id, "reset_cron", value);
+    pub(super) fn change_label_color(&mut self, index: i32) {
+        if let Some(id) = self.editable_label_id()
+            && let Some(color) = LabelColor::ALL.get(index as usize)
+        {
+            let result = self.edit_label_property(&id, "color", json!(color));
             self.note_result(result);
         }
     }
 
     pub(super) fn note_to_task(&mut self) {
-        let Some(id) = self.editable_note_id() else {
+        let Some(id) = self.editable_label_id().filter(|_| self.panel.get_note()) else {
             return;
         };
         let result = (|| {
@@ -676,27 +707,44 @@ impl App {
             self.edit_label_property(&id, "type", json!("task"))
         })();
         if result.is_ok() {
-            self.workspace.editing = false;
             self.note = None;
             self.refresh();
-            self.edit_config();
+            self.sync_editor_fields();
         }
         self.note_result(result);
     }
 
     pub(super) fn note_action(&mut self, action: &str) {
-        if self.editable_note_id().is_none() {
+        if self.editable_label_id().is_none() || !self.panel.get_note() {
+            return;
+        }
+        self.panel.set_note_link_entry(action == "link");
+        if action == "link" {
             return;
         }
         if let Some(note) = &mut self.note {
             let result = note.action(action);
             self.panel
                 .set_note_markdown(note.format() == Format::Markdown);
-            if action == "picture"
+            self.panel.set_markdown_mode(note.markdown_mode());
+            if matches!(action, "picture" | "file")
                 && let Some(click_away) = &self.click_away
             {
                 // The file dialog is separate from the panel's window.
                 click_away.take_dismissal();
+            }
+            self.note_result(result);
+        }
+    }
+
+    pub(super) fn note_insert_link(&mut self, address: &str) {
+        if self.editable_label_id().is_none() || !self.panel.get_note() {
+            return;
+        }
+        if let Some(note) = &mut self.note {
+            let result = note.insert_web_link(address);
+            if result.is_ok() {
+                self.panel.set_note_link_entry(false);
             }
             self.note_result(result);
         }
@@ -713,21 +761,32 @@ impl App {
     }
 
     fn edit_label_property(&mut self, id: &str, field: &str, value: Value) -> io::Result<()> {
+        self.edit_selected_config(id, |label| {
+            label[field] = value;
+            Ok(())
+        })?;
+        if field == "reset_cron" {
+            self.checked_reset_minute = None;
+        }
+        Ok(())
+    }
+
+    fn edit_selected_config(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&mut Value) -> io::Result<()>,
+    ) -> io::Result<()> {
         let config = Config::edit_labels(&self.directory.join("labels.json"), |labels| {
             let label = labels
                 .iter_mut()
                 .find(|label| label["id"].as_str() == Some(id))
                 .ok_or_else(|| io::Error::other("找不到此标签"))?;
-            label[field] = value;
-            Ok(())
+            edit(label)
         })?;
         if let Some(label) = config.labels.into_iter().find(|label| label.id == id)
             && let Some(current) = self.config.labels.iter_mut().find(|label| label.id == id)
         {
             *current = label;
-        }
-        if field == "reset_cron" {
-            self.checked_reset_minute = None;
         }
         self.refresh();
         Ok(())

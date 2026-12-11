@@ -79,10 +79,37 @@ pub struct Label {
     #[serde(default, rename = "type")]
     pub kind: LabelKind,
     #[serde(default)]
+    pub color: LabelColor,
+    #[serde(default)]
     pub tasks: Vec<Task>,
     pub complete_when: Option<CompletionRule>,
-    #[serde(default = "reset::Schedule::daily")]
-    pub reset_cron: Option<reset::Schedule>,
+    #[serde(default = "reset::Schedules::daily")]
+    pub reset_cron: Option<reset::Schedules>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LabelColor {
+    #[default]
+    Yellow,
+    Green,
+    Pink,
+    Purple,
+    Blue,
+    Gray,
+    Charcoal,
+}
+
+impl LabelColor {
+    pub const ALL: [Self; 7] = [
+        Self::Yellow,
+        Self::Green,
+        Self::Pink,
+        Self::Purple,
+        Self::Blue,
+        Self::Gray,
+        Self::Charcoal,
+    ];
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -269,7 +296,11 @@ impl Preferences {
         let mut changed = false;
         let mut reset = HashSet::new();
         for label in &config.labels {
-            let Some(schedule) = &label.reset_cron else {
+            let Some(schedule) = label
+                .reset_cron
+                .as_ref()
+                .filter(|schedule| label.kind == LabelKind::Task && !schedule.entries().is_empty())
+            else {
                 changed |= self.reset_periods.remove(&label.id).is_some();
                 continue;
             };

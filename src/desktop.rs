@@ -480,7 +480,7 @@ impl Bar {
         let width = scale(self.handle, 368).min(area.right - area.left);
         let height = scale(self.handle, height_dip).min(area.bottom - area.top);
         let left = self.bounds.right.min(area.right - width);
-        let requested_top = anchor.map_or(area.bottom - height - scale(self.handle, 12), |y| {
+        let requested_top = anchor.map_or(area.top + scale(self.handle, 12), |y| {
             self.bounds.top + scale(self.handle, y.round() as i32)
         });
         let top = requested_top.clamp(area.top, area.bottom - height);

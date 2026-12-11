@@ -61,6 +61,32 @@ fn write_text(out: &mut String, text: &str) {
     }
 }
 
+pub(super) fn web_address(value: &str) -> Option<url::Url> {
+    let address = url::Url::parse(value.trim()).ok()?;
+    (matches!(address.scheme(), "http" | "https")
+        && !address.as_str().contains(['"', '\\', '<', '>']))
+    .then_some(address)
+}
+
+pub(super) fn file_attachment(target: &str) -> Option<&str> {
+    let id = target.strip_prefix("note-file:")?;
+    (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+fn start_link(out: &mut String, target: &str) {
+    out.push_str(r#"{\field{\*\fldinst HYPERLINK ""#);
+    write_text(out, target);
+    out.push_str(r#""}{\fldrslt "#);
+}
+
+pub(super) fn hyperlink(label: &str, target: &str) -> String {
+    let mut out = String::new();
+    start_link(&mut out, target);
+    write_text(&mut out, label);
+    out.push_str("}}");
+    document(&out)
+}
+
 fn in_picture(group: &str) -> Option<Picture<'_>> {
     let text = group.split_once(DESCRIPTION)?.1.split_once('}')?.0;
     let (id, width) = text.rsplit_once('-')?;
@@ -146,6 +172,7 @@ pub(super) fn markdown(source: &str) -> String {
     let mut out = String::new();
     let mut list = Vec::new();
     let mut inline_image: Option<String> = None;
+    let mut linked = false;
     for event in parser {
         if let Some(ref id) = inline_image {
             if matches!(event, Event::End(TagEnd::Image)) {
@@ -167,7 +194,15 @@ pub(super) fn markdown(source: &str) -> String {
             Event::Start(Tag::Strong) => out.push_str(r"{\b "),
             Event::Start(Tag::Emphasis) => out.push_str(r"{\i "),
             Event::Start(Tag::Strikethrough) => out.push_str(r"{\strike "),
-            Event::Start(Tag::Link { .. }) => out.push_str(r"{\ul "),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if file_attachment(&dest_url).is_some() {
+                    start_link(&mut out, &dest_url);
+                    linked = true;
+                } else if let Some(address) = web_address(&dest_url) {
+                    start_link(&mut out, address.as_str());
+                    linked = true;
+                }
+            }
             Event::Start(Tag::List(index)) => list.push(index),
             Event::Start(Tag::Item) => {
                 if let Some(Some(index)) = list.last_mut() {
@@ -186,9 +221,13 @@ pub(super) fn markdown(source: &str) -> String {
                 }
             }
             Event::End(TagEnd::Heading(_) | TagEnd::CodeBlock) => out.push_str(r"}\par "),
-            Event::End(
-                TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link,
-            ) => out.push('}'),
+            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => out.push('}'),
+            Event::End(TagEnd::Link) => {
+                if linked {
+                    out.push_str("}}");
+                    linked = false;
+                }
+            }
             Event::End(TagEnd::List(_)) => {
                 list.pop();
             }

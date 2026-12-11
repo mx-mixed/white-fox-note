@@ -3,7 +3,7 @@ use std::{
     cell::Cell,
     io,
     mem::{ManuallyDrop, size_of},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     slice,
 };
@@ -11,9 +11,9 @@ use windows::Win32::{
     System::Ole::{OleInitialize, OleUninitialize},
     UI::{Controls::RichEdit::*, Shell::SHCreateMemStream},
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     System::{
         DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW},
         LibraryLoader::{GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
@@ -35,7 +35,7 @@ use windows_sys::Win32::{
             },
             KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V},
         },
-        Shell::{DefSubclassProc, SetWindowSubclass},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW},
         WindowsAndMessaging::*,
     },
 };
@@ -55,6 +55,7 @@ pub(super) enum Style {
 
 pub(super) struct Control {
     handle: HWND,
+    owner: HWND,
     library: HMODULE,
     ole_initialized: bool,
     events: Box<EditEvents>,
@@ -65,6 +66,10 @@ struct EditEvents {
     paste: Cell<bool>,
     composing: Cell<bool>,
     candidate_lists: Cell<u32>,
+    activity: Cell<bool>,
+    resume_on_click: Cell<bool>,
+    resume: Cell<bool>,
+    link: Cell<Option<CHARRANGE>>,
 }
 
 impl Control {
@@ -104,6 +109,7 @@ impl Control {
         };
         let control = Self {
             handle,
+            owner,
             library,
             ole_initialized,
             events: Box::default(),
@@ -111,6 +117,23 @@ impl Control {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
+        if unsafe {
+            SetWindowSubclass(
+                owner,
+                Some(owner_window_proc),
+                handle as usize,
+                (&*control.events as *const EditEvents) as usize,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        control.send(EM_SETEVENTMASK, 0, ENM_LINK as isize);
+        control.send(
+            EM_SETEDITSTYLE,
+            SES_NOFOCUSLINKNOTIFY as usize,
+            SES_NOFOCUSLINKNOTIFY as isize,
+        );
         if unsafe {
             SetWindowSubclass(
                 handle,
@@ -132,16 +155,16 @@ impl Control {
         unsafe { SendMessageW(self.handle, message, word, parameter) }
     }
 
-    pub fn layout(&self, bounds: RECT) -> bool {
+    pub fn layout(&self, bounds: RECT, raise: bool) -> bool {
         unsafe {
             SetWindowPos(
                 self.handle,
-                null_mut(),
+                HWND_TOP,
                 bounds.left,
                 bounds.top,
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | if raise { 0 } else { SWP_NOZORDER },
             ) != 0
         }
     }
@@ -190,6 +213,34 @@ impl Control {
         self.events.paste.replace(false)
     }
 
+    pub fn take_activity(&self) -> bool {
+        self.events.activity.replace(false)
+    }
+
+    pub fn resume_on_click(&self, enabled: bool) {
+        self.events.resume_on_click.set(enabled);
+    }
+
+    pub fn take_resume(&self) -> bool {
+        self.events.resume.replace(false)
+    }
+
+    pub fn take_link(&self) -> Option<String> {
+        let range = self.events.link.take()?;
+        let text = self.range_text(range);
+        let text = text.trim();
+        let target = if let Some(instruction) = text.strip_prefix("HYPERLINK ") {
+            instruction
+                .trim_start()
+                .strip_prefix('"')?
+                .split('"')
+                .next()?
+        } else {
+            text
+        };
+        Some(target.into())
+    }
+
     pub fn is_composing(&self) -> bool {
         if self.events.composing.get() {
             return true;
@@ -231,6 +282,27 @@ impl Control {
 
     pub fn select(&self, range: &CHARRANGE) {
         self.send(EM_EXSETSEL, 0, range as *const _ as isize);
+    }
+
+    pub fn range_text(&self, range: CHARRANGE) -> String {
+        let length = range.cpMax.saturating_sub(range.cpMin).max(0) as usize;
+        let mut text = vec![0u16; length + 1];
+        let mut range = TEXTRANGEW {
+            chrg: range,
+            lpstrText: PWSTR(text.as_mut_ptr()),
+        };
+        let read = self.send(EM_GETTEXTRANGE, 0, &mut range as *mut _ as isize);
+        String::from_utf16_lossy(&text[..(read.max(0) as usize).min(length)]).replace('\r', "\n")
+    }
+
+    pub fn scroll_position(&self) -> POINT {
+        let mut point = POINT::default();
+        self.send(EM_GETSCROLLPOS, 0, &mut point as *mut _ as isize);
+        point
+    }
+
+    pub fn scroll_to(&self, point: POINT) {
+        self.send(EM_SETSCROLLPOS, 0, &point as *const _ as isize);
     }
 
     pub fn find(&self, start: i32, text: &str) -> Option<CHARRANGE> {
@@ -298,6 +370,14 @@ impl Control {
     }
 
     pub fn load_rtf(&self, text: &str) -> io::Result<()> {
+        self.stream_in(text, 0)
+    }
+
+    pub fn insert_rtf(&self, text: &str) -> io::Result<()> {
+        self.stream_in(text, SFF_SELECTION)
+    }
+
+    fn stream_in(&self, text: &str, flags: u32) -> io::Result<()> {
         let mut bytes = text.as_bytes();
         let mut stream = EDITSTREAM {
             dwCookie: (&mut bytes as *mut &[u8]) as usize,
@@ -306,7 +386,7 @@ impl Control {
         };
         self.send(
             EM_STREAMIN,
-            SF_RTF as usize,
+            (SF_RTF | flags) as usize,
             (&mut stream as *mut EDITSTREAM) as isize,
         );
         stream_result(&stream)
@@ -379,6 +459,7 @@ impl Drop for Control {
         unsafe {
             if !self.handle.is_null() {
                 DestroyWindow(self.handle);
+                RemoveWindowSubclass(self.owner, Some(owner_window_proc), self.handle as usize);
             }
             if self.ole_initialized {
                 OleUninitialize();
@@ -440,6 +521,15 @@ unsafe extern "system" fn edit_window_proc(
     data: usize,
 ) -> LRESULT {
     let events = unsafe { &*(data as *const EditEvents) };
+    if matches!(
+        message,
+        WM_KEYDOWN | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_LBUTTONDOWN | WM_PASTE
+    ) {
+        events.activity.set(true);
+    }
+    if events.resume_on_click.get() && message == WM_MOUSEACTIVATE {
+        return MA_NOACTIVATE as LRESULT;
+    }
     if message == WM_IME_STARTCOMPOSITION
         || (message == WM_IME_COMPOSITION && parameter & GCS_COMPSTR as LPARAM != 0)
     {
@@ -477,6 +567,9 @@ unsafe extern "system" fn edit_window_proc(
         return 0;
     }
     let result = unsafe { DefSubclassProc(window, message, word, parameter) };
+    if message == WM_LBUTTONUP && events.resume_on_click.get() && events.link.get().is_none() {
+        events.resume.set(true);
+    }
     if matches!(message, WM_IME_ENDCOMPOSITION | WM_KILLFOCUS) {
         events.composing.set(false);
         events.candidate_lists.set(0);
@@ -484,10 +577,66 @@ unsafe extern "system" fn edit_window_proc(
     result
 }
 
-pub(super) fn choose_image(owner: HWND) -> io::Result<Option<PathBuf>> {
+unsafe extern "system" fn owner_window_proc(
+    window: HWND,
+    message: u32,
+    word: WPARAM,
+    parameter: LPARAM,
+    control: usize,
+    data: usize,
+) -> LRESULT {
+    if message == WM_NOTIFY && parameter != 0 {
+        let header = unsafe { &*(parameter as *const windows::Win32::UI::Controls::NMHDR) };
+        if header.hwndFrom.0 as usize == control && header.code == EN_LINK {
+            let link = unsafe { (parameter as *const ENLINK).read_unaligned() };
+            if link.msg == WM_LBUTTONUP
+                && (unsafe { GetWindowLongW(control as HWND, GWL_STYLE) } & ES_READONLY as i32 != 0
+                    || unsafe { GetKeyState(VK_CONTROL as i32) } < 0)
+            {
+                let events = unsafe { &*(data as *const EditEvents) };
+                events.link.set(Some(link.chrg));
+                return 1;
+            }
+        }
+    }
+    unsafe { DefSubclassProc(window, message, word, parameter) }
+}
+
+pub(super) fn open_web(owner: HWND, address: &str) -> io::Result<()> {
+    let result = unsafe {
+        ShellExecuteW(
+            owner,
+            null(),
+            desktop::wide(address).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as usize > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other("无法打开链接"))
+    }
+}
+
+pub(super) fn reveal_file(path: &Path) -> io::Result<()> {
+    let mut argument = std::ffi::OsString::from("/select,");
+    argument.push(path);
+    std::process::Command::new("explorer.exe")
+        .arg(argument)
+        .spawn()?;
+    Ok(())
+}
+
+pub(super) fn choose_file(owner: HWND, image: bool) -> io::Result<Option<PathBuf>> {
     use std::os::windows::ffi::OsStringExt;
     let mut name = vec![0u16; 32768];
-    let filter = desktop::wide("图片\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0");
+    let filter = desktop::wide(if image {
+        "图片\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0"
+    } else {
+        "所有文件\0*.*\0"
+    });
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
@@ -502,7 +651,7 @@ pub(super) fn choose_image(owner: HWND) -> io::Result<Option<PathBuf>> {
         return if error == 0 {
             Ok(None)
         } else {
-            Err(io::Error::other(format!("打开图片对话框失败 ({error})")))
+            Err(io::Error::other(format!("打开文件对话框失败 ({error})")))
         };
     }
     let length = name

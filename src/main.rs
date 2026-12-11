@@ -72,7 +72,7 @@ impl App {
             .click_away
             .as_ref()
             .is_some_and(ClickAway::take_dismissal);
-        if dismissed && !self.workspace.panel_pin {
+        if dismissed && !self.workspace.panel_pinned() {
             self.close_panel();
         }
     }
@@ -88,7 +88,7 @@ impl App {
         self.tick_plugins();
         let panel_height = if self.panel.get_settings() {
             358
-        } else if self.panel.get_note() {
+        } else if self.panel.get_note() || self.workspace.editing {
             515
         } else {
             let description_height = if self.panel.get_description().is_empty() {
@@ -134,6 +134,9 @@ impl App {
         {
             self.panel_handle = handle;
             desktop::tool_window(handle, bar.handle());
+            if self.workspace.panel_pinned() {
+                desktop::detach_window(handle);
+            }
             self.click_away = Some(ClickAway::watch(bar.handle(), handle));
         }
         let panel = (self.panel_open && !self.panel_handle.is_null()).then_some(self.panel_handle);
@@ -147,9 +150,9 @@ impl App {
                 return;
             }
         };
-        if let Some(handle) = panel
-            .filter(|_| !self.workspace.panel_detached && (!hidden || self.workspace.panel_pin))
-        {
+        if let Some(handle) = panel.filter(|_| {
+            !self.workspace.panel_detached && (!hidden || self.workspace.panel_pinned())
+        }) {
             let _ = bar.position_panel(handle, self.panel_anchor, panel_height);
         }
         self.panel.set_desktop_hint(
@@ -157,7 +160,7 @@ impl App {
                 .update(&self.directory, bar.device(), !auto_hide)
                 .into(),
         );
-        if hidden && self.panel_open && !self.workspace.panel_pin {
+        if hidden && self.panel_open && !self.workspace.panel_pinned() {
             self.close_panel();
         }
         self.sync_note();
@@ -343,6 +346,7 @@ impl App {
                     title: label.title.as_str().into(),
                     status: status.name().into(),
                     tone: status.color(),
+                    palette: label.color as i32,
                     hidden: self.prefs.labels.hidden(&label.id, today),
                     alarm: self.plugins.iter().any(|((id, _), run)| {
                         id == &label.id
@@ -382,7 +386,7 @@ impl App {
             }),
         );
         self.panel.set_auto_hide(self.prefs.auto_hide);
-        self.panel.set_pinned(self.workspace.panel_pin);
+        self.panel.set_pinned(self.workspace.panel_pinned());
         self.panel.set_editing(self.workspace.editing);
         let selected = self
             .selected
@@ -396,6 +400,7 @@ impl App {
             return;
         };
         self.panel.set_note(label.kind == config::LabelKind::Note);
+        self.panel.set_palette(label.color as i32);
         self.panel
             .set_read_only(self.prefs.labels.trash.contains(&label.id));
         let status = self.status(&label.id, label.status);
@@ -487,7 +492,8 @@ impl App {
                     None => (false, false, "", slint::Color::from_rgb_u8(80, 70, 48)),
                 };
                 let mut title = task.title.clone();
-                if task.fit_work_area
+                if !self.workspace.editing
+                    && task.fit_work_area
                     && let Ok(area) = desktop::work_area()
                 {
                     let width = area.right - area.left;
@@ -908,9 +914,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_dismiss(|| with_app(App::close_panel));
     panel.on_toggle_edit(|| with_app(App::toggle_edit));
     panel.on_note_edit_title(|text| with_app(|app| app.note_edit_title(text.as_str())));
-    panel.on_note_edit_cron(|text| with_app(|app| app.note_edit_cron(text.as_str())));
     panel.on_note_to_task(|| with_app(App::note_to_task));
     panel.on_note_action(|action| with_app(|app| app.note_action(action.as_str())));
+    panel.on_note_link(|address| with_app(|app| app.note_insert_link(address.as_str())));
+    panel.on_change_color(|color| with_app(|app| app.change_label_color(color)));
+    panel.on_edit_task(|id| with_app(|app| app.edit_task(id.as_str())));
+    panel.on_cancel_task(|| with_app(App::cancel_task_edit));
+    panel.on_save_task(|form| with_app(|app| app.save_task_edit(form)));
+    panel.on_browse_task(|| with_app(App::browse_task_program));
+    panel.on_change_completion(|mode, count| {
+        with_app(|app| app.change_completion(mode, count.as_str()))
+    });
+    panel.on_edit_cron(|index, text| with_app(|app| app.edit_cron(index, text.as_str())));
+    panel.on_remove_cron(|index| with_app(|app| app.remove_cron(index)));
+    panel.on_add_cron(|| with_app(App::add_cron));
+    panel.on_save_crons(|| with_app(App::save_crons));
     panel.on_toggle_pin(|| with_app(App::toggle_panel_pin));
     panel.on_begin_drag(|| with_app(App::begin_panel_drag));
     panel.window().on_close_requested(|| {
@@ -1087,6 +1105,85 @@ mod tests {
         assert!(line_present());
         app.sidebar.set_drop_slot(-1);
         assert!(!line_present());
+    }
+
+    #[test]
+    fn panel_task_edits_keep_existing_options_and_store_multiple_crons() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = serde_json::json!({
+            "labels": [{"id":"label", "title":"工作", "tasks":[
+                {"id":"check", "title":"检查", "program":"cmd.exe",
+                 "args":["/c","echo a b"], "plugin":{"alarm":{"sound":true}}}
+            ]}]
+        });
+        let path = directory.path().join("labels.json");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let mut app = test_app(directory.path(), settings);
+        app.workspace.editing = true;
+        app.edit_task("check");
+        let mut form = app.panel.get_task_form();
+        assert_eq!(form.arguments, "/c\necho a b");
+        form.title = "运行检查".into();
+        form.arguments = "/c\necho new args".into();
+        form.update_status = true;
+        form.complete_on_start = true;
+        app.save_task_edit(form);
+        assert!(!app.panel.get_task_form_open());
+        app.edit_task("");
+        app.save_task_edit(TaskForm {
+            title: "第二项".into(),
+            program: "notepad.exe".into(),
+            ..Default::default()
+        });
+        assert!(!app.panel.get_task_form_open());
+        app.change_completion(3, "2");
+        app.add_cron();
+        app.add_cron();
+        app.edit_cron(0, "0 14 * * mon");
+        app.edit_cron(1, "24 16 * * tue");
+        assert!(
+            app.panel
+                .get_cron_rows()
+                .row_data(0)
+                .unwrap()
+                .next
+                .contains("周一 14:00")
+        );
+        app.save_crons();
+        app.change_label_color(2);
+        let saved = Config::load(&path).unwrap();
+        let label = saved.label("label").unwrap();
+        assert_eq!(label.color as i32, 2);
+        assert_eq!(label.tasks.len(), 2);
+        let task = &label.tasks[0];
+        assert_eq!(task.title, "运行检查");
+        assert_eq!(task.args, ["/c", "echo new args"]);
+        assert!(task.update_status && task.complete_on == config::CompleteOn::Start);
+        assert!(task.plugin.as_ref().unwrap().alarm.sound);
+        assert!(matches!(
+            label.complete_when,
+            Some(config::CompletionRule::AtLeast { count: 2 })
+        ));
+        assert_eq!(label.reset_cron.as_ref().unwrap().entries().len(), 2);
+    }
+
+    #[test]
+    fn editing_temporarily_pins_detail_without_changing_previous_pin() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(
+            directory.path(),
+            serde_json::json!({
+                "labels": [{"id":"label", "title":"Note", "type":"note"}],
+            }),
+        );
+        app.toggle_edit();
+        assert!(app.panel.get_editing() && app.panel.get_pinned());
+        app.toggle_edit();
+        assert!(!app.panel.get_editing() && !app.panel.get_pinned());
+        app.toggle_panel_pin();
+        app.toggle_edit();
+        app.toggle_edit();
+        assert!(!app.panel.get_editing() && app.panel.get_pinned());
     }
 
     #[test]
