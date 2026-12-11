@@ -85,6 +85,8 @@ pub struct Label {
     pub complete_when: Option<CompletionRule>,
     #[serde(default = "reset::Schedules::daily")]
     pub reset_cron: Option<reset::Schedules>,
+    #[serde(default)]
+    task_settings: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -118,6 +120,43 @@ pub enum LabelKind {
     #[default]
     Task,
     Note,
+}
+
+pub fn change_label_kind(raw: &mut serde_json::Value, kind: LabelKind) -> io::Result<()> {
+    use serde_json::{Map, Value, json};
+    const TASK_FIELDS: [&str; 3] = ["tasks", "complete_when", "reset_cron"];
+    let label = raw
+        .as_object_mut()
+        .ok_or_else(|| io::Error::other("标签配置无效"))?;
+    let was_note = label.get("type").and_then(Value::as_str) == Some("note");
+    if was_note == (kind == LabelKind::Note) {
+        return Ok(());
+    }
+    match kind {
+        LabelKind::Note => {
+            let mut saved = Map::new();
+            for field in TASK_FIELDS {
+                if let Some(value) = label.remove(field) {
+                    saved.insert(field.into(), value);
+                }
+            }
+            if !saved.is_empty() {
+                label.insert("task_settings".into(), Value::Object(saved));
+            }
+            label.insert("type".into(), json!("note"));
+        }
+        LabelKind::Task => {
+            if let Some(Value::Object(mut saved)) = label.remove("task_settings") {
+                for field in TASK_FIELDS {
+                    if let Some(value) = saved.remove(field) {
+                        label.insert(field.into(), value);
+                    }
+                }
+            }
+            label.insert("type".into(), json!("task"));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -457,6 +496,9 @@ impl Config {
                     "记事标签 {} 不能包含任务",
                     label.id
                 )));
+            }
+            if label.kind == LabelKind::Task && label.task_settings.is_some() {
+                return Err(io::Error::other("任务标签请直接填写任务配置"));
             }
             let mut tasks = HashSet::new();
             for task in &label.tasks {

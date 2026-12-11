@@ -7,21 +7,30 @@ pub(super) struct Edit {
     pub selection: CHARRANGE,
 }
 
-pub(super) fn edit(control: &Control, action: &str) -> Option<Edit> {
+pub(super) fn edit(control: &Control, action: &str, formatted: bool) -> Option<Edit> {
     let range = control.selection();
-    let selected = control.range_text(range);
+    let current = control.range_text(range);
+    let selected = if formatted && current.is_empty() {
+        match action {
+            "bold" | "italic" | "strike" => "文字",
+            "code" => "代码",
+            _ => "",
+        }
+    } else {
+        &current
+    };
     let edit = match action {
-        "bold" => wrap(range, &selected, "**", "**"),
-        "italic" => wrap(range, &selected, "*", "*"),
-        "strike" => wrap(range, &selected, "~~", "~~"),
-        "code" => code(range, &selected),
+        "bold" => wrap(range, selected, "**", "**"),
+        "italic" => wrap(range, selected, "*", "*"),
+        "strike" => wrap(range, selected, "~~", "~~"),
+        "code" => code(range, selected),
         "heading" | "bullet" | "numbered" | "check" => lines(control, range, action),
         _ => return None,
     };
     Some(edit)
 }
 
-fn count(text: &str) -> i32 {
+pub(super) fn count(text: &str) -> i32 {
     text.encode_utf16().count() as i32
 }
 
@@ -61,7 +70,7 @@ fn code(range: CHARRANGE, text: &str) -> Edit {
     }
 }
 
-fn byte_offset(text: &str, units: i32) -> usize {
+pub(super) fn byte_offset(text: &str, units: i32) -> usize {
     let mut remaining = units;
     for (index, character) in text.char_indices() {
         if remaining <= 0 {

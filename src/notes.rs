@@ -1,3 +1,4 @@
+mod markdown;
 mod markdown_tools;
 mod native;
 mod rtf;
@@ -22,8 +23,6 @@ use windows_sys::Win32::{
 const DOCUMENT_LIMIT: usize = 48 * 1024 * 1024;
 const ASSET_LIMIT: usize = 12 * 1024 * 1024;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(400);
-const SPLIT_PREVIEW_DELAY: Duration = Duration::from_millis(150);
-const HYBRID_PREVIEW_DELAY: Duration = Duration::from_millis(1200);
 
 pub(crate) fn choose_program(owner: HWND) -> io::Result<Option<PathBuf>> {
     native::choose_file(owner, false)
@@ -42,9 +41,9 @@ pub enum Format {
 enum MarkdownMode {
     #[default]
     Edit,
+    #[serde(alias = "hybrid")]
     View,
     Split,
-    Hybrid,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -71,7 +70,7 @@ pub struct Editor {
     layout: Option<[i32; 4]>,
     preview_layout: Option<[i32; 4]>,
     preview_dirty: bool,
-    hybrid_activity: Instant,
+    projection: Option<markdown::Projection>,
     modified_at: Option<Instant>,
     needs_save: bool,
 }
@@ -98,7 +97,7 @@ impl Editor {
             layout: None,
             preview_layout: None,
             preview_dirty: true,
-            hybrid_activity: Instant::now() - HYBRID_PREVIEW_DELAY,
+            projection: None,
             modified_at: None,
             needs_save: false,
         };
@@ -127,8 +126,14 @@ impl Editor {
         }
     }
 
-    fn can_edit_body(&self) -> bool {
-        self.editing && (self.format() == Format::Rich || self.mode() != MarkdownMode::View)
+    fn is_editing_preview(&self) -> bool {
+        self.editing
+            && self.format() == Format::Markdown
+            && match self.mode() {
+                MarkdownMode::Edit => false,
+                MarkdownMode::View => true,
+                MarkdownMode::Split => self.preview.as_ref().is_some_and(Control::was_focused_last),
+            }
     }
 
     pub fn update(&mut self) {
@@ -169,26 +174,22 @@ impl Editor {
                     Some([left, (middle + gap).min(bottom - 1), right, bottom]),
                 );
             }
-            MarkdownMode::Hybrid => {
-                let preview = (self.hybrid_activity.elapsed() >= HYBRID_PREVIEW_DELAY
-                    && !self.preview_dirty)
-                    .then_some(layout);
-                self.layout_controls(Some(layout), preview);
-            }
         }
     }
 
     fn layout_controls(&mut self, source: Option<[i32; 4]>, preview: Option<[i32; 4]>) {
-        layout_control(&self.control, &mut self.layout, source, false);
+        layout_control(&self.control, &mut self.layout, source);
         if let Some(control) = &self.preview {
-            let hybrid = self.format() == Format::Markdown && self.mode() == MarkdownMode::Hybrid;
-            control.resume_on_click(hybrid);
-            layout_control(control, &mut self.preview_layout, preview, hybrid);
+            layout_control(control, &mut self.preview_layout, preview);
         }
     }
 
     pub fn focus(&self) {
-        if self.can_edit_body() && self.preview_layout != self.layout {
+        if self.is_editing_preview() {
+            if let Some(preview) = &self.preview {
+                preview.focus();
+            }
+        } else if self.editing {
             self.control.focus();
         }
     }
@@ -199,11 +200,15 @@ impl Editor {
         }
         self.save()?;
         self.editing = editing;
+        self.preview_dirty |= self.format() == Format::Markdown && !editing;
         if let Err(error) = self.prepare_preview() {
             self.editing = !editing;
             return Err(error);
         }
         self.control.read_only(!editing);
+        if let Some(preview) = &self.preview {
+            preview.read_only(!editing);
+        }
         self.update();
         if editing {
             self.focus();
@@ -216,13 +221,27 @@ impl Editor {
             return Ok(());
         }
         match action {
-            "rich" => self.switch(Format::Rich)?,
-            "markdown" => self.switch(Format::Markdown)?,
-            "md-edit" => self.set_mode(MarkdownMode::Edit)?,
-            "md-view" => self.set_mode(MarkdownMode::View)?,
-            "md-split" => self.set_mode(MarkdownMode::Split)?,
-            "md-hybrid" => self.set_mode(MarkdownMode::Hybrid)?,
-            _ if !self.can_edit_body() => return Ok(()),
+            "rich" => {
+                self.switch(Format::Rich)?;
+                self.focus();
+                return Ok(());
+            }
+            "markdown" => {
+                self.switch(Format::Markdown)?;
+                self.focus();
+                return Ok(());
+            }
+            "md-edit" => return self.set_mode(MarkdownMode::Edit),
+            "md-view" => return self.set_mode(MarkdownMode::View),
+            "md-split" => return self.set_mode(MarkdownMode::Split),
+            _ => {}
+        }
+        self.observe()?;
+        let from_preview = self.is_editing_preview();
+        if from_preview {
+            self.select_source_from_preview()?;
+        }
+        match action {
             "picture" => {
                 if let Some(path) = native::choose_file(self.parent, true)? {
                     if fs::metadata(&path)?.len() > ASSET_LIMIT as u64 {
@@ -254,7 +273,7 @@ impl Editor {
                 }
             }
             _ => {
-                if let Some(edit) = markdown_tools::edit(&self.control, action) {
+                if let Some(edit) = markdown_tools::edit(&self.control, action, from_preview) {
                     self.control.select(&edit.range);
                     self.control.replace_text(&edit.text);
                     self.control.select(&edit.selection);
@@ -262,17 +281,21 @@ impl Editor {
                 }
             }
         }
-        if self.can_edit_body() && action != "md-hybrid" {
-            self.hybrid_activity = Instant::now();
-            self.update();
+        if from_preview {
+            self.show_source_change_in_preview()?;
         }
         self.focus();
         Ok(())
     }
 
     pub fn insert_web_link(&mut self, input: &str) -> io::Result<()> {
-        if !self.can_edit_body() {
+        if !self.editing {
             return Ok(());
+        }
+        self.observe()?;
+        let from_preview = self.is_editing_preview();
+        if from_preview {
+            self.select_source_from_preview()?;
         }
         let address = rtf::web_address(input)
             .ok_or_else(|| io::Error::other("请输入有效的 HTTP 或 HTTPS 地址"))?;
@@ -283,7 +306,9 @@ impl Editor {
             selection.trim()
         };
         self.insert_link(label, address.as_str())?;
-        self.update();
+        if from_preview {
+            self.show_source_change_in_preview()?;
+        }
         self.focus();
         Ok(())
     }
@@ -357,13 +382,9 @@ impl Editor {
     }
 
     pub fn poll(&mut self) -> io::Result<()> {
-        let preview_activity = self.preview.as_ref().is_some_and(Control::take_resume);
-        if self.control.take_activity() || preview_activity {
-            self.hybrid_activity = Instant::now();
-            if preview_activity {
-                self.update();
-                self.focus();
-            }
+        // Reading either control can finalize an IME composition.
+        if self.composing() {
+            return Ok(());
         }
         let link = self
             .control
@@ -372,13 +393,9 @@ impl Editor {
         if let Some(target) = link {
             self.open_link(&target)?;
         }
-        // Rich Edit can finalize an IME composition when its text is streamed out.
-        // Leave the document alone until the input method confirms or cancels it.
-        if self.control.is_composing() {
-            self.hybrid_activity = Instant::now();
-            return Ok(());
-        }
-        if self.control.take_paste() && self.can_edit_body() {
+        let source_paste = self.control.take_paste();
+        let preview_paste = self.preview.as_ref().is_some_and(Control::take_paste);
+        if self.editing && (source_paste || preview_paste) {
             if let Some(image) = native::clipboard_image(self.parent) {
                 let bytes = match image {
                     ClipboardImage::Png(bytes) => bytes,
@@ -390,24 +407,22 @@ impl Editor {
                         png_bytes(DynamicImage::from_decoder(decoder).map_err(io::Error::other)?)?
                     }
                 };
+                if preview_paste {
+                    self.observe()?;
+                    self.select_source_from_preview()?;
+                }
                 self.insert_image(&bytes)?;
+                if preview_paste {
+                    self.show_source_change_in_preview()?;
+                }
+            } else if preview_paste {
+                self.preview.as_ref().unwrap().paste_text();
             } else {
                 self.control.paste_text();
             }
         }
-        self.observe();
-        if self.format() == Format::Markdown && self.preview_dirty {
-            let ready = match self.mode() {
-                MarkdownMode::Edit | MarkdownMode::View => false,
-                MarkdownMode::Split => self
-                    .modified_at
-                    .is_none_or(|time| time.elapsed() >= SPLIT_PREVIEW_DELAY),
-                MarkdownMode::Hybrid => self.hybrid_activity.elapsed() >= HYBRID_PREVIEW_DELAY,
-            };
-            if ready {
-                self.refresh_preview()?;
-            }
-        }
+        self.observe()?;
+        self.prepare_preview()?;
         if self
             .modified_at
             .is_some_and(|time| time.elapsed() >= AUTOSAVE_DELAY)
@@ -418,7 +433,10 @@ impl Editor {
     }
 
     pub fn save(&mut self) -> io::Result<()> {
-        self.observe();
+        if self.composing() {
+            return Err(io::Error::other("请先确认当前输入法候选"));
+        }
+        self.observe()?;
         if self.modified_at.is_some() {
             match self.document.format {
                 Format::Rich => {
@@ -442,10 +460,28 @@ impl Editor {
         Ok(())
     }
 
-    fn observe(&mut self) {
-        if self.can_edit_body() && self.control.take_modified() {
+    fn composing(&self) -> bool {
+        self.control.is_composing() || self.preview.as_ref().is_some_and(Control::is_composing)
+    }
+
+    fn observe(&mut self) -> io::Result<()> {
+        if !self.editing {
+            return Ok(());
+        }
+        if self.control.take_modified() {
             self.note_changed();
         }
+        if self.format() == Format::Markdown
+            && self.mode() != MarkdownMode::Edit
+            && let Some(preview) = &self.preview
+            && preview.take_modified()
+        {
+            if let Err(error) = self.apply_preview_edit() {
+                self.preview.as_ref().unwrap().set_modified(true);
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     fn note_changed(&mut self) {
@@ -453,24 +489,28 @@ impl Editor {
         self.modified_at = Some(now);
         if self.format() == Format::Markdown {
             self.preview_dirty = true;
-            self.hybrid_activity = now;
         }
     }
 
     fn set_mode(&mut self, mode: MarkdownMode) -> io::Result<()> {
         if self.format() != Format::Markdown || self.mode() == mode {
+            self.focus();
             return Ok(());
         }
         self.save()?;
+        if self.is_editing_preview() {
+            self.select_source_from_preview()?;
+        }
         let previous = self.document.markdown_mode;
         self.document.markdown_mode = mode;
-        if let Err(error) = self.prepare_preview() {
+        self.preview_dirty = true;
+        if let Err(error) = self.show_source_change_in_preview() {
             self.document.markdown_mode = previous;
             return Err(error);
         }
-        self.hybrid_activity = Instant::now();
         self.needs_save = true;
         self.update();
+        self.focus();
         self.save()
     }
 
@@ -522,18 +562,96 @@ impl Editor {
         if !self.preview_dirty {
             return Ok(());
         }
+        let rendered = markdown::render(self.control.text());
+        self.load_preview(rendered, None)
+    }
+
+    fn load_preview(
+        &mut self,
+        rendered: markdown::Rendered,
+        selection: Option<CHARRANGE>,
+    ) -> io::Result<()> {
         if self.preview.is_none() {
             self.preview = Some(Control::new(self.parent)?);
         }
         let preview = self.preview.as_ref().unwrap();
         let scroll = preview.scroll_position();
-        let content = rtf::markdown(&self.control.text());
-        let result = self.render_rtf(preview, &content);
-        preview.read_only(true);
+        let result = self.render_rtf(preview, &rendered.content);
+        preview.read_only(!self.editing);
+        if let Some(selection) = selection {
+            preview.select_visible(selection, markdown_tools::count(&rendered.projection.text))?;
+        }
         preview.scroll_to(scroll);
+        preview.clear_history();
         result?;
+        self.projection = Some(rendered.projection);
         self.preview_dirty = false;
         Ok(())
+    }
+
+    fn select_source_from_preview(&self) -> io::Result<()> {
+        if let (Some(preview), Some(projection)) = (&self.preview, &self.projection) {
+            self.control
+                .select(&projection.source_selection(preview.visible_selection()?));
+        }
+        Ok(())
+    }
+
+    fn show_source_change_in_preview(&mut self) -> io::Result<()> {
+        if self.mode() == MarkdownMode::Edit {
+            return Ok(());
+        }
+        self.refresh_preview()?;
+        if let (Some(preview), Some(projection)) = (&self.preview, &self.projection) {
+            preview.select_visible(
+                projection.visible_selection(self.control.selection()),
+                markdown_tools::count(&projection.text),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_preview_edit(&mut self) -> io::Result<()> {
+        let preview = self.preview.as_ref().unwrap();
+        let projection = self.projection.as_ref().unwrap();
+        let edited = preview.visible_text()?;
+        if edited == projection.text {
+            return Ok(());
+        }
+        let old = self.control.text();
+        let render_edit = |preserve_whitespace| {
+            let update = projection.apply_edit(&edited, preserve_whitespace);
+            markdown::render(markdown::merge_edit(&projection.source, &old, update))
+        };
+        let mut rendered = render_edit(false);
+        if rendered.projection.text != edited
+            && markdown::difference(&projection.text, &edited)
+                .is_some_and(|(_, inserted)| inserted.contains([' ', '\t', '\n']))
+        {
+            let alternative = render_edit(true);
+            if alternative.projection.text == edited {
+                rendered = alternative;
+            }
+        }
+        if let Some((range, text)) = markdown::difference(&old, &rendered.projection.source) {
+            let scroll = self.control.scroll_position();
+            self.control.select(&CHARRANGE {
+                cpMin: markdown_tools::count(&old[..range.start]),
+                cpMax: markdown_tools::count(&old[..range.end]),
+            });
+            self.control.replace_text(text);
+            self.control.scroll_to(scroll);
+            self.control.take_modified();
+            self.modified_at = Some(Instant::now());
+        }
+        if rendered.projection.text == edited {
+            self.projection = Some(rendered.projection);
+            self.preview_dirty = false;
+            Ok(())
+        } else {
+            let selection = preview.visible_selection()?;
+            self.load_preview(rendered, Some(selection))
+        }
     }
 
     fn render_rtf(&self, control: &Control, content: &str) -> io::Result<()> {
@@ -702,25 +820,17 @@ impl Editor {
     }
 }
 
-fn layout_control(
-    control: &Control,
-    current: &mut Option<[i32; 4]>,
-    desired: Option<[i32; 4]>,
-    raise: bool,
-) {
+fn layout_control(control: &Control, current: &mut Option<[i32; 4]>, desired: Option<[i32; 4]>) {
     if *current == desired {
         return;
     }
     if let Some([left, top, right, bottom]) = desired {
-        if control.layout(
-            RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
-            raise,
-        ) {
+        if control.layout(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }) {
             *current = desired;
         }
     } else {
@@ -825,7 +935,7 @@ mod tests {
             let mut editor = Editor::open(id.into(), directory.path(), host.0, true).unwrap();
             editor.switch(format).unwrap();
             editor.control.replace_text("已确认的正文");
-            editor.observe();
+            editor.observe().unwrap();
             let due = Instant::now() - AUTOSAVE_DELAY;
             editor.modified_at = Some(due);
             let before = fs::read(&editor.path).ok();
@@ -964,7 +1074,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_split_and_hybrid_preview_never_replace_source() {
+    fn markdown_view_and_split_edit_the_same_source() {
         let host = Host::new();
         unsafe { ShowWindow(host.0, SW_SHOWNOACTIVATE) };
         let directory = tempfile::tempdir().unwrap();
@@ -978,21 +1088,136 @@ mod tests {
         assert!(editor.preview.as_ref().unwrap().text().starts_with("标题"));
         assert_eq!(editor.control.text(), "# 标题\n并排看");
 
-        editor.action("md-hybrid").unwrap();
-        assert!(editor.preview_layout.is_none());
-        editor.hybrid_activity = Instant::now() - HYBRID_PREVIEW_DELAY;
-        editor.update();
-        assert_eq!(editor.layout, editor.preview_layout);
-        editor.control.select(&CHARRANGE { cpMin: 4, cpMax: 4 });
-        editor.control.replace_text("😀");
+        let preview = editor.preview.as_ref().unwrap();
+        assert_eq!(preview.visible_text().unwrap(), "标题\n并排看");
+        preview.select(&CHARRANGE { cpMin: 1, cpMax: 1 });
+        preview.replace_text("😀");
         editor.poll().unwrap();
-        editor.update();
-        assert!(editor.preview_layout.is_none());
-        assert_eq!(editor.control.text(), "# 标题😀\n并排看");
+        assert_eq!(editor.control.text(), "# 标😀题\n并排看");
+        editor.action("md-view").unwrap();
+        assert!(editor.layout.is_none());
+        let preview = editor.preview.as_ref().unwrap();
+        preview.select(&CHARRANGE { cpMin: 4, cpMax: 4 });
+        preview.replace_text("甲");
+        editor.poll().unwrap();
+        assert_eq!(editor.control.text(), "# 标😀题甲\n并排看");
         editor.save().unwrap();
         let saved: Document = config::read_json(&editor.path).unwrap();
-        assert_eq!(saved.markdown_mode, MarkdownMode::Hybrid);
-        assert_eq!(saved.markdown, "# 标题😀\n并排看");
+        assert_eq!(saved.markdown_mode, MarkdownMode::View);
+        assert_eq!(saved.markdown, "# 标😀题甲\n并排看");
+    }
+
+    #[test]
+    fn markdown_formatted_edits_preserve_links_images_tables_and_style() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
+        editor.action("markdown").unwrap();
+        let markdown = concat!(
+            "# 标题\n\n**甲乙** [链接](https://example.com) `f(x)` &amp; \\*\n\n",
+            "![图片](note-image:sample)\n\n- [ ] 待办\n- 已有\n\n",
+            "|甲|乙|\n|-|-|\n|1|2|\n\n```rust\nlet x = 2;\n```\n"
+        );
+        editor.control.replace_text(markdown);
+        editor.action("md-view").unwrap();
+        let preview = editor.preview.as_ref().unwrap();
+        let visible = preview.visible_text().unwrap();
+        assert_eq!(visible, editor.projection.as_ref().unwrap().text);
+        let link = preview.find(0, "链接").unwrap();
+        preview.select(&link);
+        editor.action("italic").unwrap();
+        assert_eq!(
+            editor.control.text(),
+            markdown.replace("[链接]", "[*链接*]")
+        );
+        assert!(
+            !editor
+                .preview
+                .as_ref()
+                .unwrap()
+                .visible_text()
+                .unwrap()
+                .starts_with("HYPERLINK")
+        );
+
+        let preview = editor.preview.as_ref().unwrap();
+        let bold = preview.find(0, "甲乙").unwrap();
+        preview.select(&CHARRANGE {
+            cpMin: bold.cpMin + 1,
+            cpMax: bold.cpMin + 1,
+        });
+        preview.replace_text("😀");
+        editor.poll().unwrap();
+        editor.save().unwrap();
+        let saved: Document = config::read_json(&editor.path).unwrap();
+        assert_eq!(
+            saved.markdown,
+            markdown
+                .replace("甲乙", "甲😀乙")
+                .replace("[链接]", "[*链接*]")
+        );
+    }
+
+    #[test]
+    fn markdown_view_saves_new_paragraphs_and_loads_old_mode_names() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
+        editor.action("markdown").unwrap();
+        editor.action("md-view").unwrap();
+        editor.preview.as_ref().unwrap().replace_text("第一段");
+        editor.poll().unwrap();
+        editor.preview.as_ref().unwrap().replace_text("\n");
+        editor.poll().unwrap();
+        assert_eq!(
+            editor.preview.as_ref().unwrap().visible_text().unwrap(),
+            "第一段\n"
+        );
+        editor.preview.as_ref().unwrap().replace_text("第二段");
+        editor.poll().unwrap();
+        assert_eq!(editor.control.text(), "第一段\n\n第二段");
+        editor.set_editing(false).unwrap();
+        let preview = editor.preview.as_ref().unwrap();
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_CHAR;
+        unsafe { SendMessageW(preview.handle(), WM_CHAR, '甲' as usize, 0) };
+        assert_eq!(preview.visible_text().unwrap(), "第一段\n第二段");
+        assert_eq!(
+            serde_json::from_str::<MarkdownMode>(r#""hybrid""#).unwrap(),
+            MarkdownMode::View
+        );
+    }
+
+    #[test]
+    fn formatted_markdown_keeps_spaces_and_defers_saving_during_ime() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
+        editor.action("markdown").unwrap();
+        editor.action("md-view").unwrap();
+        editor.preview.as_ref().unwrap().replace_text("Hello");
+        editor.poll().unwrap();
+        editor.preview.as_ref().unwrap().replace_text(" ");
+        editor.poll().unwrap();
+        assert_eq!(
+            editor.preview.as_ref().unwrap().visible_text().unwrap(),
+            "Hello "
+        );
+        editor.preview.as_ref().unwrap().replace_text("world");
+        editor.poll().unwrap();
+        assert_eq!(editor.control.text(), "Hello world");
+        editor.save().unwrap();
+
+        let before = fs::read(&editor.path).unwrap();
+        let handle = editor.preview.as_ref().unwrap().handle();
+        editor.preview.as_ref().unwrap().replace_text("你好");
+        unsafe { SendMessageW(handle, WM_IME_STARTCOMPOSITION, 0, 0) };
+        editor.poll().unwrap();
+        assert_eq!(editor.control.text(), "Hello world");
+        assert_eq!(fs::read(&editor.path).unwrap(), before);
+        unsafe { SendMessageW(handle, WM_IME_ENDCOMPOSITION, 0, 0) };
+        editor.poll().unwrap();
+        editor.save().unwrap();
+        assert_eq!(editor.control.text(), "Hello world你好");
     }
 
     #[test]

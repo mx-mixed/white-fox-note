@@ -116,6 +116,8 @@ global Glyph {
     out property <string> bullets: "M 3 6 H 5 M 3 12 H 5 M 3 18 H 5 M 8 6 H 21 M 8 12 H 21 M 8 18 H 21";
     out property <string> numbered: "M 3 5 L 5 3 V 9 M 3 9 H 7 M 3 13 Q 7 11 7 14 L 3 18 H 7 M 11 6 H 21 M 11 16 H 21";
     out property <string> check: "M 3 4 H 21 V 20 H 3 Z M 7 12 L 10 15 L 17 8";
+    out property <string> source: "M 8 7 L 3 12 L 8 17 M 16 7 L 21 12 L 16 17 M 14 5 L 10 19";
+    out property <string> split-horizontal: "M 3 4 H 21 V 20 H 3 Z M 3 12 H 21 M 7 8 H 17 M 7 16 H 14";
 }
 
 struct Swatch { name: string, accent: color, ink: color }
@@ -650,7 +652,7 @@ export component Panel inherits Window {
     callback reload-config();
     callback quit();
     callback note-edit-title(string);
-    callback note-to-task();
+    callback change-label-kind(bool);
     callback note-action(string);
     callback note-link(string);
     callback change-color(int);
@@ -880,7 +882,13 @@ export component Panel inherits Window {
                     placeholder-text: "标签名";
                     edited(text) => { root.note-edit-title(text); }
                 }
-                ColorPicker { selected: root.palette; picked(index) => { root.change-color(index); } }
+                HorizontalLayout {
+                    height: 29px; spacing: 4px; alignment: start;
+                    NoteTool { width: 52px; text: "记事"; label: "切换至记事标签，保留任务配置";
+                        clicked => { root.change-label-kind(false); } hint(text) => { root.header-hint = text; } }
+                    NoteTool { width: 52px; text: "任务"; active: true; }
+                    ColorPicker { selected: root.palette; picked(index) => { root.change-color(index); } }
+                }
                 HorizontalLayout {
                     alignment: start; spacing: 4px;
                     NoteTool { width: 73px; text: "独立完成"; active: root.completion-mode == 0;
@@ -945,7 +953,7 @@ export component Panel inherits Window {
             height: 29px; spacing: 4px;
             NoteTool { width: 52px; text: "记事"; active: true; }
             NoteTool { width: 52px; text: "任务"; label: "转换为任务标签";
-                clicked => { root.note-to-task(); } hint(text) => { root.note-hint = text; } }
+                clicked => { root.change-label-kind(true); } hint(text) => { root.note-hint = text; } }
             ColorPicker {
                 selected: root.palette; picked(index) => { root.change-color(index); }
                 hint(text) => { root.note-hint = text; }
@@ -957,18 +965,17 @@ export component Panel inherits Window {
                 clicked => { root.note-action("rich"); } }
             NoteTool { width: 76px; text: "Markdown"; active: root.note-markdown;
                 clicked => { root.note-action("markdown"); } }
-            if root.note-markdown: NoteTool { width: 46px; text: "编辑"; active: root.markdown-mode == 0;
-                clicked => { root.note-action("md-edit"); } }
-            if root.note-markdown: NoteTool { width: 46px; text: "视图"; active: root.markdown-mode == 1;
-                clicked => { root.note-action("md-view"); } }
-            if root.note-markdown: NoteTool { width: 46px; text: "对比"; active: root.markdown-mode == 2;
-                label: "上方编辑，下方预览"; clicked => { root.note-action("md-split"); }
+            if root.note-markdown: NoteTool { width: 32px; glyph: Glyph.source; active: root.markdown-mode == 0;
+                label: "源码编辑"; clicked => { root.note-action("md-edit"); }
                 hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 46px; text: "混合"; active: root.markdown-mode == 3;
-                label: "停笔后自动预览，单击正文返回编辑"; clicked => { root.note-action("md-hybrid"); }
+            if root.note-markdown: NoteTool { width: 32px; glyph: Glyph.eye; active: root.markdown-mode == 1;
+                label: "视图编辑"; clicked => { root.note-action("md-view"); }
+                hint(text) => { root.note-hint = text; } }
+            if root.note-markdown: NoteTool { width: 32px; glyph: Glyph.split-horizontal; active: root.markdown-mode == 2;
+                label: "上下对比，两个区域均可编辑"; clicked => { root.note-action("md-split"); }
                 hint(text) => { root.note-hint = text; } }
         }
-        if !root.note-link-entry && (!root.note-markdown || root.markdown-mode != 1): HorizontalLayout {
+        if !root.note-link-entry: HorizontalLayout {
             height: 27px; spacing: 3px; alignment: start;
             NoteTool { width: 28px; text: "B"; bold: true; label: "加粗";
                 clicked => { root.note-action("bold"); } hint(text) => { root.note-hint = text; } }

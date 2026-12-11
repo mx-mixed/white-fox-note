@@ -11,7 +11,7 @@ use windows::Win32::{
     System::Ole::{OleInitialize, OleUninitialize},
     UI::{Controls::RichEdit::*, Shell::SHCreateMemStream},
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{BSTR, IUnknown, Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::{
     Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     System::{
@@ -45,6 +45,10 @@ const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 
+thread_local! {
+    static LAST_EDITOR: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Style {
     Bold,
@@ -59,6 +63,7 @@ pub(super) struct Control {
     library: HMODULE,
     ole_initialized: bool,
     events: Box<EditEvents>,
+    contains_images: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -66,9 +71,6 @@ struct EditEvents {
     paste: Cell<bool>,
     composing: Cell<bool>,
     candidate_lists: Cell<u32>,
-    activity: Cell<bool>,
-    resume_on_click: Cell<bool>,
-    resume: Cell<bool>,
     link: Cell<Option<CHARRANGE>>,
 }
 
@@ -113,6 +115,7 @@ impl Control {
             library,
             ole_initialized,
             events: Box::default(),
+            contains_images: Cell::new(false),
         };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
@@ -155,16 +158,16 @@ impl Control {
         unsafe { SendMessageW(self.handle, message, word, parameter) }
     }
 
-    pub fn layout(&self, bounds: RECT, raise: bool) -> bool {
+    pub fn layout(&self, bounds: RECT) -> bool {
         unsafe {
             SetWindowPos(
                 self.handle,
-                HWND_TOP,
+                null_mut(),
                 bounds.left,
                 bounds.top,
                 bounds.right - bounds.left,
                 bounds.bottom - bounds.top,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE | if raise { 0 } else { SWP_NOZORDER },
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
             ) != 0
         }
     }
@@ -205,7 +208,7 @@ impl Control {
         modified
     }
 
-    fn set_modified(&self, modified: bool) {
+    pub fn set_modified(&self, modified: bool) {
         self.send(EM_SETMODIFY, usize::from(modified), 0);
     }
 
@@ -213,16 +216,8 @@ impl Control {
         self.events.paste.replace(false)
     }
 
-    pub fn take_activity(&self) -> bool {
-        self.events.activity.replace(false)
-    }
-
-    pub fn resume_on_click(&self, enabled: bool) {
-        self.events.resume_on_click.set(enabled);
-    }
-
-    pub fn take_resume(&self) -> bool {
-        self.events.resume.replace(false)
+    pub fn was_focused_last(&self) -> bool {
+        LAST_EDITOR.get() == self.handle
     }
 
     pub fn take_link(&self) -> Option<String> {
@@ -349,6 +344,7 @@ impl Control {
                 result as u32
             )));
         }
+        self.contains_images.set(true);
         Ok(())
     }
 
@@ -357,6 +353,105 @@ impl Control {
         let mut text = vec![0; length + 1];
         let read = unsafe { GetWindowTextW(self.handle, text.as_mut_ptr(), text.len() as i32) };
         String::from_utf16_lossy(&text[..read.max(0) as usize]).replace("\r\n", "\n")
+    }
+
+    pub fn visible_text(&self) -> io::Result<String> {
+        let document = self.text_document()?;
+        let length = self.raw_length();
+        let visible = visible_prefix(&document, length)?;
+        if !self.contains_images.get() {
+            return Ok(String::from_utf16_lossy(&visible).replace(['\r', '\u{b}'], "\n"));
+        }
+        let mut visible = visible.to_vec();
+        let mut raw = vec![0u16; length as usize + 1];
+        let request = GETTEXTEX {
+            cb: (raw.len() * 2) as u32,
+            flags: GT_RAWTEXT,
+            codepage: 1200,
+            ..Default::default()
+        };
+        self.send(
+            EM_GETTEXTEX,
+            &request as *const _ as usize,
+            raw.as_mut_ptr() as isize,
+        );
+        // TOM replaces inline image markers with spaces when filtering hidden
+        // text. Recover their positions from the raw control text.
+        for (position, value) in raw.into_iter().enumerate() {
+            if value == 0xfffc {
+                let index = visible_prefix(&document, position as i32)?.len();
+                if let Some(value) = visible.get_mut(index) {
+                    *value = 0xfffc;
+                }
+            }
+        }
+        Ok(String::from_utf16_lossy(&visible).replace(['\r', '\u{b}'], "\n"))
+    }
+
+    pub fn visible_selection(&self) -> io::Result<CHARRANGE> {
+        let source = self.selection();
+        let document = self.text_document()?;
+        let start = visible_prefix(&document, source.cpMin)?.len() as i32;
+        let end = if source.cpMin == source.cpMax {
+            start
+        } else {
+            visible_prefix(&document, source.cpMax)?.len() as i32
+        };
+        Ok(CHARRANGE {
+            cpMin: start,
+            cpMax: end,
+        })
+    }
+
+    pub fn select_visible(&self, range: CHARRANGE, visible_length: i32) -> io::Result<()> {
+        let raw_length = self.raw_length();
+        if raw_length == visible_length {
+            self.select(&range);
+            return Ok(());
+        }
+        let document = self.text_document()?;
+        let raw = |offset: i32| -> io::Result<i32> {
+            let (mut start, mut end) = (0, raw_length);
+            while start < end {
+                let mid = start + (end - start) / 2;
+                if (visible_prefix(&document, mid)?.len() as i32) < offset {
+                    start = mid + 1;
+                } else {
+                    end = mid;
+                }
+            }
+            Ok(start)
+        };
+        let start = raw(range.cpMin)?;
+        let end = if range.cpMin == range.cpMax {
+            start
+        } else {
+            raw(range.cpMax)?
+        };
+        self.select(&CHARRANGE {
+            cpMin: start,
+            cpMax: end,
+        });
+        Ok(())
+    }
+
+    fn text_document(&self) -> io::Result<ITextDocument2> {
+        let mut pointer = null_mut::<std::ffi::c_void>();
+        self.send(EM_GETOLEINTERFACE, 0, &mut pointer as *mut _ as isize);
+        if pointer.is_null() {
+            return Err(io::Error::other("无法读取 Markdown 视图"));
+        }
+        let unknown = unsafe { IUnknown::from_raw(pointer) };
+        unknown.cast::<ITextDocument2>().map_err(io::Error::other)
+    }
+
+    fn raw_length(&self) -> i32 {
+        let request = GETTEXTLENGTHEX {
+            flags: GETTEXTLENGTHEX_FLAGS(GTL_PRECISE.0 | GTL_NUMCHARS.0),
+            codepage: 1200,
+        };
+        self.send(EM_GETTEXTLENGTHEX, &request as *const _ as usize, 0)
+            .max(0) as i32
     }
 
     pub fn set_text(&self, text: &str) {
@@ -370,7 +465,9 @@ impl Control {
     }
 
     pub fn load_rtf(&self, text: &str) -> io::Result<()> {
-        self.stream_in(text, 0)
+        self.stream_in(text, 0)?;
+        self.contains_images.set(false);
+        Ok(())
     }
 
     pub fn insert_rtf(&self, text: &str) -> io::Result<()> {
@@ -458,6 +555,9 @@ impl Drop for Control {
     fn drop(&mut self) {
         unsafe {
             if !self.handle.is_null() {
+                if LAST_EDITOR.get() == self.handle {
+                    LAST_EDITOR.set(null_mut());
+                }
                 DestroyWindow(self.handle);
                 RemoveWindowSubclass(self.owner, Some(owner_window_proc), self.handle as usize);
             }
@@ -467,6 +567,12 @@ impl Drop for Control {
             windows_sys::Win32::Foundation::FreeLibrary(self.library);
         }
     }
+}
+
+// TOM ranges preserve exact hyperlink boundaries without moving the selection.
+fn visible_prefix(document: &ITextDocument2, position: i32) -> io::Result<BSTR> {
+    let range = unsafe { document.Range2(0, position) }.map_err(io::Error::other)?;
+    unsafe { range.GetText2(tomNoHidden.0) }.map_err(io::Error::other)
 }
 
 fn stream_result(stream: &EDITSTREAM) -> io::Result<()> {
@@ -521,14 +627,8 @@ unsafe extern "system" fn edit_window_proc(
     data: usize,
 ) -> LRESULT {
     let events = unsafe { &*(data as *const EditEvents) };
-    if matches!(
-        message,
-        WM_KEYDOWN | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_LBUTTONDOWN | WM_PASTE
-    ) {
-        events.activity.set(true);
-    }
-    if events.resume_on_click.get() && message == WM_MOUSEACTIVATE {
-        return MA_NOACTIVATE as LRESULT;
+    if message == WM_SETFOCUS {
+        LAST_EDITOR.set(window);
     }
     if message == WM_IME_STARTCOMPOSITION
         || (message == WM_IME_COMPOSITION && parameter & GCS_COMPSTR as LPARAM != 0)
@@ -567,9 +667,6 @@ unsafe extern "system" fn edit_window_proc(
         return 0;
     }
     let result = unsafe { DefSubclassProc(window, message, word, parameter) };
-    if message == WM_LBUTTONUP && events.resume_on_click.get() && events.link.get().is_none() {
-        events.resume.set(true);
-    }
     if matches!(message, WM_IME_ENDCOMPOSITION | WM_KILLFOCUS) {
         events.composing.set(false);
         events.candidate_lists.set(0);

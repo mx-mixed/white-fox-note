@@ -231,12 +231,17 @@ impl App {
             let was_running = run.running();
             let was_current = run.label_state_current;
             changed |= run.poll();
+            let Some(label) = self
+                .config
+                .label(label_id)
+                .filter(|label| label.kind == config::LabelKind::Task)
+            else {
+                continue;
+            };
             if run.label_state_current
                 && (!was_current || previous != run.state || was_running && !run.running())
             {
-                if let Some(label) = self.config.label(label_id)
-                    && label.complete_when.is_some()
-                {
+                if label.complete_when.is_some() {
                     if self
                         .prefs
                         .record_completion(label, &run.task, run.state == Status::Done)
@@ -348,15 +353,16 @@ impl App {
                     tone: status.color(),
                     palette: label.color as i32,
                     hidden: self.prefs.labels.hidden(&label.id, today),
-                    alarm: self.plugins.iter().any(|((id, _), run)| {
-                        id == &label.id
-                            && run.alarm.is_some()
-                            && run
-                                .task
-                                .plugin
-                                .as_ref()
-                                .is_some_and(|options| options.alarm.follow_label)
-                    }),
+                    alarm: label.kind == config::LabelKind::Task
+                        && self.plugins.iter().any(|((id, _), run)| {
+                            id == &label.id
+                                && run.alarm.is_some()
+                                && run
+                                    .task
+                                    .plugin
+                                    .as_ref()
+                                    .is_some_and(|options| options.alarm.follow_label)
+                        }),
                 }
             })
             .collect::<Vec<_>>();
@@ -381,7 +387,10 @@ impl App {
                 labels::Page::Notes | labels::Page::Trash
             ) && self.plugins.iter().any(|((id, _), run)| {
                 !self.prefs.labels.trash.contains(id)
-                    && self.config.label(id).is_some()
+                    && self
+                        .config
+                        .label(id)
+                        .is_some_and(|label| label.kind == config::LabelKind::Task)
                     && run.alarm.is_some()
             }),
         );
@@ -914,7 +923,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_dismiss(|| with_app(App::close_panel));
     panel.on_toggle_edit(|| with_app(App::toggle_edit));
     panel.on_note_edit_title(|text| with_app(|app| app.note_edit_title(text.as_str())));
-    panel.on_note_to_task(|| with_app(App::note_to_task));
+    panel.on_change_label_kind(|task| {
+        with_app(|app| {
+            app.change_label_kind(if task {
+                config::LabelKind::Task
+            } else {
+                config::LabelKind::Note
+            })
+        })
+    });
     panel.on_note_action(|action| with_app(|app| app.note_action(action.as_str())));
     panel.on_note_link(|address| with_app(|app| app.note_insert_link(address.as_str())));
     panel.on_change_color(|color| with_app(|app| app.change_label_color(color)));
@@ -1184,6 +1201,41 @@ mod tests {
         app.toggle_edit();
         app.toggle_edit();
         assert!(!app.panel.get_editing() && app.panel.get_pinned());
+    }
+
+    #[test]
+    fn changing_label_kind_keeps_the_note_and_restores_task_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = serde_json::json!({
+            "labels":[{"id":"label", "title":"测试", "description":"保留", "type":"task",
+                "tasks":[{"id":"first","title":"一","program":"cmd.exe","args":["/c", "echo test"]}],
+                "complete_when":{"mode":"selected","tasks":["first"]},
+                "reset_cron":["0 14 * * MON","24 16 * * TUE"]}]
+        });
+        let settings_path = directory.path().join("labels.json");
+        std::fs::write(&settings_path, settings.to_string()).unwrap();
+        let note_path = directory.path().join("notes/document-sentinel");
+        std::fs::create_dir_all(note_path.parent().unwrap()).unwrap();
+        std::fs::write(&note_path, "保留原正文").unwrap();
+        let mut app = test_app(directory.path(), settings.clone());
+        app.workspace.editing = true;
+        app.refresh();
+
+        app.change_label_kind(config::LabelKind::Note);
+        assert!(app.panel.get_note());
+        let saved: serde_json::Value = config::read_json(&settings_path).unwrap();
+        assert!(saved["labels"][0].get("tasks").is_none());
+        assert_eq!(
+            saved["labels"][0]["task_settings"]["tasks"],
+            settings["labels"][0]["tasks"]
+        );
+        assert_eq!(std::fs::read_to_string(&note_path).unwrap(), "保留原正文");
+
+        app.change_label_kind(config::LabelKind::Task);
+        assert!(!app.panel.get_note());
+        assert!(app.workspace.editing);
+        let saved: serde_json::Value = config::read_json(&settings_path).unwrap();
+        assert_eq!(saved, settings);
     }
 
     #[test]

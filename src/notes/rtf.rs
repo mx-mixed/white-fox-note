@@ -1,5 +1,4 @@
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::{cell::RefCell, fmt::Write, io};
 
 const HEADER: &str = r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0\fnil Microsoft YaHei UI;}{\f1\fmodern Consolas;}}\f0\fs20 ";
@@ -21,7 +20,7 @@ impl<'a> Picture<'a> {
         })
     }
 
-    fn reference(&self, out: &mut String) {
+    pub fn reference(&self, out: &mut String) {
         let _ = write!(out, "{IMAGE}{} {}}}", self.id, self.width);
     }
 
@@ -42,7 +41,7 @@ pub(super) fn document(body: &str) -> String {
     format!("{HEADER}{body}}}")
 }
 
-fn write_text(out: &mut String, text: &str) {
+pub(super) fn write_text(out: &mut String, text: &str) {
     for unit in text.encode_utf16() {
         match unit {
             10 => out.push_str(r"\line "),
@@ -73,7 +72,7 @@ pub(super) fn file_attachment(target: &str) -> Option<&str> {
     (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
 }
 
-fn start_link(out: &mut String, target: &str) {
+pub(super) fn start_link(out: &mut String, target: &str) {
     out.push_str(r#"{\field{\*\fldinst HYPERLINK ""#);
     write_text(out, target);
     out.push_str(r#""}{\fldrslt "#);
@@ -162,100 +161,6 @@ fn rewrite_groups(
     }
     output.push_str(&text[last..]);
     Ok(output)
-}
-
-pub(super) fn markdown(source: &str) -> String {
-    let parser = Parser::new_ext(
-        source,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
-    );
-    let mut out = String::new();
-    let mut list = Vec::new();
-    let mut inline_image: Option<String> = None;
-    let mut linked = false;
-    for event in parser {
-        if let Some(ref id) = inline_image {
-            if matches!(event, Event::End(TagEnd::Image)) {
-                Picture { id, width: 100 }.reference(&mut out);
-                inline_image = None;
-            }
-            continue;
-        }
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                let size = match level {
-                    HeadingLevel::H1 => 34,
-                    HeadingLevel::H2 => 28,
-                    _ => 24,
-                };
-                let _ = write!(out, r"{{\b\fs{size} ");
-            }
-            Event::Start(Tag::CodeBlock(_)) => out.push_str(r"{\f1 "),
-            Event::Start(Tag::Strong) => out.push_str(r"{\b "),
-            Event::Start(Tag::Emphasis) => out.push_str(r"{\i "),
-            Event::Start(Tag::Strikethrough) => out.push_str(r"{\strike "),
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                if file_attachment(&dest_url).is_some() {
-                    start_link(&mut out, &dest_url);
-                    linked = true;
-                } else if let Some(address) = web_address(&dest_url) {
-                    start_link(&mut out, address.as_str());
-                    linked = true;
-                }
-            }
-            Event::Start(Tag::List(index)) => list.push(index),
-            Event::Start(Tag::Item) => {
-                if let Some(Some(index)) = list.last_mut() {
-                    let _ = write!(out, "{index}. ");
-                    *index = index.saturating_add(1);
-                } else {
-                    write_text(&mut out, "• ");
-                }
-            }
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                if let Some(id) = dest_url
-                    .strip_prefix("note-image:")
-                    .filter(|id| asset_id(id))
-                {
-                    inline_image = Some(id.to_owned());
-                }
-            }
-            Event::End(TagEnd::Heading(_) | TagEnd::CodeBlock) => out.push_str(r"}\par "),
-            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => out.push('}'),
-            Event::End(TagEnd::Link) => {
-                if linked {
-                    out.push_str("}}");
-                    linked = false;
-                }
-            }
-            Event::End(TagEnd::List(_)) => {
-                list.pop();
-            }
-            Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::TableHead | TagEnd::TableRow) => {
-                paragraph(&mut out)
-            }
-            Event::End(TagEnd::TableCell) => out.push_str(r"\tab "),
-            Event::Code(text) => {
-                out.push_str(r"{\f1 ");
-                write_text(&mut out, &text);
-                out.push('}');
-            }
-            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
-                write_text(&mut out, &text)
-            }
-            Event::SoftBreak => out.push(' '),
-            Event::HardBreak => out.push_str(r"\line "),
-            Event::Rule => {
-                write_text(&mut out, "────────");
-                paragraph(&mut out);
-            }
-            Event::TaskListMarker(checked) => {
-                write_text(&mut out, if checked { "☑ " } else { "☐ " })
-            }
-            _ => {}
-        }
-    }
-    document(&out)
 }
 
 fn paragraph(out: &mut String) {
@@ -374,9 +279,9 @@ mod tests {
 
     #[test]
     fn renders_markdown_and_uses_only_local_images() {
-        let result = markdown(
+        let result = super::super::markdown::render(
             "**粗体** ~~gone~~\n\n![a](note-image:abc) ![external](https://example.com/image)\n\n[link](javascript:alert)",
-        );
+        ).content;
         assert!(
             result.contains(r"{\b \u31895?\u20307?}") && result.contains(r"{\strike gone}"),
             "{result}"

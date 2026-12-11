@@ -696,22 +696,39 @@ impl App {
         }
     }
 
-    pub(super) fn note_to_task(&mut self) {
-        let Some(id) = self.editable_label_id().filter(|_| self.panel.get_note()) else {
+    pub(super) fn change_label_kind(&mut self, kind: LabelKind) {
+        let Some(id) = self.editable_label_id() else {
             return;
         };
+        if self
+            .config
+            .label(&id)
+            .is_none_or(|label| label.kind == kind)
+        {
+            return;
+        }
         let result = (|| {
             if let Some(note) = &mut self.note {
                 note.save()?;
             }
-            self.edit_label_property(&id, "type", json!("task"))
+            self.edit_selected_config(&id, |label| crate::config::change_label_kind(label, kind))
         })();
         if result.is_ok() {
             self.note = None;
-            self.refresh();
+            self.workspace.task_being_edited = None;
+            self.panel.set_task_form_open(false);
+            self.panel.set_note_link_entry(false);
+            self.checked_reset_minute = None;
             self.sync_editor_fields();
         }
+        let changed = result.is_ok();
         self.note_result(result);
+        if changed {
+            self.sync_note();
+            if let Some(note) = &self.note {
+                note.focus();
+            }
+        }
     }
 
     pub(super) fn note_action(&mut self, action: &str) {
