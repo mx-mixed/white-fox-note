@@ -192,6 +192,11 @@ impl Editor {
     }
 
     pub fn poll(&mut self) -> io::Result<()> {
+        // Rich Edit can finalize an IME composition when its text is streamed out.
+        // Leave the document alone until the input method confirms or cancels it.
+        if self.control.is_composing() {
+            return Ok(());
+        }
         if self.control.take_paste() && self.editing {
             if let Some(image) = native::clipboard_image(self.parent) {
                 let bytes = match image {
@@ -245,7 +250,7 @@ impl Editor {
     }
 
     fn observe(&mut self) {
-        if self.control.take_modified() && self.editing {
+        if self.editing && self.control.take_modified() {
             self.modified_at = Some(Instant::now());
         }
     }
@@ -500,8 +505,8 @@ mod tests {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GA_ROOT, GW_OWNER, GetAncestor, GetWindow, IsWindow,
-        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-        ShowWindow, WS_POPUP,
+        IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+        SetWindowPos, ShowWindow, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WS_POPUP,
     };
 
     struct Host(HWND);
@@ -534,6 +539,36 @@ mod tests {
             unsafe {
                 DestroyWindow(self.0);
             }
+        }
+    }
+
+    #[test]
+    fn autosave_waits_for_ime_composition_to_end() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        for (id, format) in [("rich", Format::Rich), ("markdown", Format::Markdown)] {
+            let mut editor = Editor::open(id.into(), directory.path(), host.0, true).unwrap();
+            editor.switch(format).unwrap();
+            editor.control.replace_text("已确认的正文");
+            editor.observe();
+            let due = Instant::now() - AUTOSAVE_DELAY;
+            editor.modified_at = Some(due);
+            let before = fs::read(&editor.path).ok();
+            let handle = editor.control.handle();
+            unsafe {
+                SendMessageW(handle, WM_IME_STARTCOMPOSITION, 0, 0);
+            }
+            assert!(editor.control.is_composing());
+            editor.poll().unwrap();
+            assert_eq!(fs::read(&editor.path).ok(), before);
+            assert_eq!(editor.modified_at, Some(due));
+
+            unsafe {
+                SendMessageW(handle, WM_IME_ENDCOMPOSITION, 0, 0);
+            }
+            assert!(!editor.control.is_composing());
+            editor.poll().unwrap();
+            assert_ne!(fs::read(&editor.path).ok(), before);
         }
     }
 

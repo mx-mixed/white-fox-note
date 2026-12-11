@@ -28,7 +28,13 @@ use windows_sys::Win32::{
             EM_EMPTYUNDOBUFFER, EM_GETMODIFY, EM_REPLACESEL, EM_SETMARGINS, EM_SETMODIFY,
             EM_SETREADONLY,
         },
-        Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V},
+        Input::{
+            Ime::{
+                GCS_COMPSTR, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
+                ImmGetCandidateListW, ImmGetContext, ImmReleaseContext,
+            },
+            KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V},
+        },
         Shell::{DefSubclassProc, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -51,7 +57,14 @@ pub(super) struct Control {
     handle: HWND,
     library: HMODULE,
     ole_initialized: bool,
-    paste: Box<Cell<bool>>,
+    events: Box<EditEvents>,
+}
+
+#[derive(Default)]
+struct EditEvents {
+    paste: Cell<bool>,
+    composing: Cell<bool>,
+    candidate_lists: Cell<u32>,
 }
 
 impl Control {
@@ -93,7 +106,7 @@ impl Control {
             handle,
             library,
             ole_initialized,
-            paste: Box::new(Cell::new(false)),
+            events: Box::default(),
         };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
@@ -103,7 +116,7 @@ impl Control {
                 handle,
                 Some(edit_window_proc),
                 1,
-                (&*control.paste as *const Cell<bool>) as usize,
+                (&*control.events as *const EditEvents) as usize,
             )
         } == 0
         {
@@ -174,7 +187,36 @@ impl Control {
     }
 
     pub fn take_paste(&self) -> bool {
-        self.paste.replace(false)
+        self.events.paste.replace(false)
+    }
+
+    pub fn is_composing(&self) -> bool {
+        if self.events.composing.get() {
+            return true;
+        }
+        let lists = self.events.candidate_lists.get();
+        if lists == 0 {
+            return false;
+        }
+        // IMEs such as Sogou can close the candidate list after Escape or
+        // Backspace without sending either of the composition-end messages.
+        let context = unsafe { ImmGetContext(self.handle) };
+        let active = if context.is_null() {
+            false
+        } else {
+            let active = (0..u32::BITS).any(|index| {
+                lists & (1 << index) != 0
+                    && unsafe { ImmGetCandidateListW(context, index, null_mut(), 0) } != 0
+            });
+            unsafe {
+                ImmReleaseContext(self.handle, context);
+            }
+            active
+        };
+        if !active {
+            self.events.candidate_lists.set(0);
+        }
+        active
     }
 
     pub fn paste_text(&self) {
@@ -397,6 +439,25 @@ unsafe extern "system" fn edit_window_proc(
     _: usize,
     data: usize,
 ) -> LRESULT {
+    let events = unsafe { &*(data as *const EditEvents) };
+    if message == WM_IME_STARTCOMPOSITION
+        || (message == WM_IME_COMPOSITION && parameter & GCS_COMPSTR as LPARAM != 0)
+    {
+        events.composing.set(true);
+    }
+    if message == WM_IME_NOTIFY {
+        let candidates = events.candidate_lists.get();
+        let changed = parameter as u32;
+        match word as u32 {
+            // Some IMEs show candidates in their own window and send
+            // WM_IME_STARTCOMPOSITION only when a candidate is selected.
+            IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE => {
+                events.candidate_lists.set(candidates | changed)
+            }
+            IMN_CLOSECANDIDATE => events.candidate_lists.set(candidates & !changed),
+            _ => {}
+        }
+    }
     if message == WM_CLOSE {
         unsafe {
             let owner = GetWindow(window, GW_OWNER);
@@ -412,10 +473,15 @@ unsafe extern "system" fn edit_window_proc(
                 || (word == VK_INSERT as usize && GetKeyState(VK_SHIFT as i32) < 0)
         };
     if shortcut || message == WM_PASTE {
-        unsafe { &*(data as *const Cell<bool>) }.set(true);
+        events.paste.set(true);
         return 0;
     }
-    unsafe { DefSubclassProc(window, message, word, parameter) }
+    let result = unsafe { DefSubclassProc(window, message, word, parameter) };
+    if matches!(message, WM_IME_ENDCOMPOSITION | WM_KILLFOCUS) {
+        events.composing.set(false);
+        events.candidate_lists.set(0);
+    }
+    result
 }
 
 pub(super) fn choose_image(owner: HWND) -> io::Result<Option<PathBuf>> {
