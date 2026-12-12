@@ -312,6 +312,39 @@ pub fn work_area() -> io::Result<RECT> {
     Ok(monitor()?.monitorInfo.rcWork)
 }
 
+#[derive(Clone, Copy)]
+pub enum PanelAnchor {
+    Top,
+    Label(f32),
+    SidebarBottom,
+}
+
+impl PanelAnchor {
+    pub fn bounds(
+        self,
+        sidebar: RECT,
+        area: RECT,
+        height_dip: i32,
+        scale: impl Fn(i32) -> i32,
+    ) -> RECT {
+        let width = scale(368).min(area.right - area.left);
+        let height = scale(height_dip).min(area.bottom - area.top);
+        let left = sidebar.right.min(area.right - width);
+        let requested_top = match self {
+            Self::Top => area.top + scale(12),
+            Self::Label(y) => sidebar.top + scale(y.round() as i32),
+            Self::SidebarBottom => sidebar.bottom - height,
+        };
+        let top = requested_top.clamp(area.top, area.bottom - height);
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+}
+
 pub struct Bar {
     handle: HWND,
     registered: bool,
@@ -473,23 +506,11 @@ impl Bar {
     pub fn position_panel(
         &self,
         panel: HWND,
-        anchor: Option<f32>,
+        anchor: PanelAnchor,
         height_dip: i32,
     ) -> io::Result<()> {
         let area = monitor()?.monitorInfo.rcWork;
-        let width = scale(self.handle, 368).min(area.right - area.left);
-        let height = scale(self.handle, height_dip).min(area.bottom - area.top);
-        let left = self.bounds.right.min(area.right - width);
-        let requested_top = anchor.map_or(area.top + scale(self.handle, 12), |y| {
-            self.bounds.top + scale(self.handle, y.round() as i32)
-        });
-        let top = requested_top.clamp(area.top, area.bottom - height);
-        let bounds = RECT {
-            left,
-            top,
-            right: left + width,
-            bottom: top + height,
-        };
+        let bounds = anchor.bounds(self.bounds, area, height_dip, |dip| scale(self.handle, dip));
         if rect(panel).is_some_and(|current| coords(current) == coords(bounds))
             || place(panel, bounds, true)
         {

@@ -3,7 +3,7 @@ mod task_editor;
 use crate::{
     App, LabelPreview, Status,
     config::{Config, LabelColor, LabelKind},
-    desktop,
+    desktop::{self, PanelAnchor},
     labels::{Hidden, Page},
     model,
     notes::{Editor, Format},
@@ -193,7 +193,7 @@ impl App {
         self.shown_result = None;
         self.panel.set_settings(false);
         self.refresh();
-        self.open_panel(anchor);
+        self.open_panel(anchor.map_or(PanelAnchor::Top, PanelAnchor::Label));
         self.sync_editor_fields();
         if edit && !self.panel_handle.is_null() {
             desktop::foreground(self.panel_handle);

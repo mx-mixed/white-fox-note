@@ -14,7 +14,7 @@ mod tray;
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use config::{Config, Preferences, Status, Task};
-use desktop::{Bar, ClickAway};
+use desktop::{Bar, ClickAway, PanelAnchor};
 use engine::Engine;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::{
@@ -36,6 +36,8 @@ slint::include_modules!();
 
 type TaskKey = (String, String);
 type TaskResult = (TaskKey, Task, tasks::ResultView);
+const SETTINGS_HEIGHT: i32 = 358;
+
 enum TaskState {
     Running { current_period: bool },
     Finished(tasks::ResultView),
@@ -55,7 +57,7 @@ struct App {
     checked_reset_minute: Option<i64>,
     selected: Option<String>,
     shown_result: Option<TaskKey>,
-    panel_anchor: Option<f32>,
+    panel_anchor: PanelAnchor,
     panel_open: bool,
     panel_handle: HWND,
     click_away: Option<ClickAway>,
@@ -87,7 +89,7 @@ impl App {
         }
         self.tick_plugins();
         let panel_height = if self.panel.get_settings() {
-            358
+            SETTINGS_HEIGHT
         } else if self.panel.get_note() || self.workspace.editing {
             515
         } else {
@@ -302,10 +304,10 @@ impl App {
         self.shown_result = None;
         self.panel.set_settings(true);
         self.refresh();
-        self.open_panel(None);
+        self.open_panel(PanelAnchor::SidebarBottom);
     }
 
-    fn open_panel(&mut self, anchor: Option<f32>) {
+    fn open_panel(&mut self, anchor: PanelAnchor) {
         self.panel_anchor = anchor;
         if !self.panel_open {
             self.panel_open = self.panel.show().is_ok();
@@ -1004,7 +1006,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         checked_reset_minute: None,
         selected: None,
         shown_result: None,
-        panel_anchor: None,
+        panel_anchor: PanelAnchor::Top,
         panel_open: false,
         panel_handle: null_mut(),
         click_away: None,
@@ -1067,7 +1069,7 @@ mod tests {
             checked_reset_minute: None,
             selected: Some("label".into()),
             shown_result: None,
-            panel_anchor: None,
+            panel_anchor: PanelAnchor::Top,
             panel_open: false,
             panel_handle: null_mut(),
             click_away: None,
@@ -1076,6 +1078,75 @@ mod tests {
             workspace: manager::Workspace::default(),
             note: None,
             tray: None,
+        }
+    }
+
+    #[test]
+    fn settings_and_quit_are_clickable_on_the_same_horizontal_line() {
+        use slint::{
+            LogicalPosition, PhysicalSize,
+            platform::{PointerEventButton, WindowEvent},
+        };
+        use std::cell::Cell;
+        use windows_sys::Win32::Foundation::RECT;
+
+        let click = |window: &slint::Window, x, y| {
+            let position = LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(directory.path(), serde_json::json!({"labels":[]}));
+        let opened = Rc::new(Cell::new(false));
+        let quit = Rc::new(Cell::new(false));
+        app.sidebar.on_open_settings({
+            let opened = opened.clone();
+            move || opened.set(true)
+        });
+        app.panel.on_quit({
+            let quit = quit.clone();
+            move || quit.set(true)
+        });
+        app.sidebar.show().unwrap();
+        app.panel.set_notice("设置读取失败\n".repeat(15).into());
+        for (height, dpi) in [(900, 96), (700, 144), (300, 96)] {
+            let scale = |dip: i32| (dip * dpi + 48) / 96;
+            let bar = RECT {
+                left: 0,
+                top: 40,
+                right: scale(216),
+                bottom: 40 + height,
+            };
+            let area = RECT { right: 1920, ..bar };
+            let sidebar = app.sidebar.window();
+            sidebar.dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: dpi as f32 / 96.,
+            });
+            sidebar.set_size(PhysicalSize::new(bar.right as u32, height as u32));
+            let y = height as f32 * 96. / dpi as f32 - 29.;
+            click(sidebar, 184., y);
+            assert!(opened.replace(false));
+            app.open_settings();
+            let panel = app.panel_anchor.bounds(bar, area, SETTINGS_HEIGHT, scale);
+            assert_eq!((panel.left, panel.bottom), (bar.right, bar.bottom));
+            assert!(panel.top >= area.top);
+            let window = app.panel.window();
+            window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: dpi as f32 / 96.,
+            });
+            window.set_size(PhysicalSize::new(
+                (panel.right - panel.left) as u32,
+                (panel.bottom - panel.top) as u32,
+            ));
+            click(
+                window,
+                48.,
+                y - (panel.top - bar.top) as f32 * 96. / dpi as f32,
+            );
+            assert!(quit.replace(false));
+            app.close_panel();
         }
     }
 

@@ -237,6 +237,10 @@ export component LabelPreview inherits Window {
     }
 }
 
+global Footer {
+    out property <length> center-from-bottom: 29px;
+}
+
 export component Sidebar inherits Window {
     title: "白狐标签";
     no-frame: true;
@@ -366,7 +370,8 @@ export component Sidebar inherits Window {
         background: #c6c5bc;
     }
     HorizontalLayout {
-        x: 15px; y: parent.height - 46px; width: parent.width - 30px; height: 34px; spacing: 4px;
+        x: 15px; y: parent.height - Footer.center-from-bottom - self.height / 2;
+        width: parent.width - 30px; height: 34px; spacing: 4px;
         ToolbarIcon { glyph: Glyph.home; label: "主页"; active: root.page == 0; alert: root.nav-alarm && root.blink;
             clicked => { root.change-page(0); } hint(text) => { root.hint = text; } }
         ToolbarIcon { glyph: Glyph.notes; label: "记事本"; active: root.page == 1;
@@ -666,6 +671,8 @@ export component Panel inherits Window {
     callback add-cron();
     callback save-crons();
     private property <color> header-ink: root.settings ? #26231b : Palette.colors[root.palette].ink;
+    private property <length> quit-height: 42px;
+    private property <length> quit-y: root.height - Footer.center-from-bottom - root.quit-height / 2;
 
     Rectangle {
         width: parent.width; height: parent.height;
@@ -714,7 +721,8 @@ export component Panel inherits Window {
     }
     if !root.note && (!root.editing || root.settings): ScrollView {
         x: 10px; y: 74px;
-        width: parent.width - 20px; height: max(0px, parent.height - 84px);
+        width: parent.width - 20px;
+        height: max(0px, (root.settings ? root.quit-y : parent.height) - self.y - 10px);
         content-width: self.width;
         content-height: max(self.visible-height, panel-content.preferred-height);
         panel-content := VerticalLayout {
@@ -739,7 +747,6 @@ export component Panel inherits Window {
                     changed has-hover => { root.engine-info-hovered = self.has-hover; }
                 }
             }
-            if root.settings: ActionRow { title: "退出白狐标签"; clicked => { root.quit(); } }
             if !root.settings && root.description != "": Text {
                 text: root.description; color: #4e493e;
                 font-size: 13px; wrap: word-wrap;
@@ -827,6 +834,11 @@ export component Panel inherits Window {
                 }
             }
         }
+    }
+    if root.settings: ActionRow {
+        x: 16px; y: root.quit-y; width: parent.width - 37px; height: root.quit-height;
+        title: "退出白狐标签";
+        clicked => { root.quit(); }
     }
     if !root.note && root.editing && !root.settings: ScrollView {
         x: 12px; y: 74px; width: parent.width - 24px;
@@ -1023,7 +1035,7 @@ export component Panel inherits Window {
         text: root.note-error; color: #903428; overflow: elide; vertical-alignment: center;
     }
     if root.settings && root.engine-info-hovered && root.desktop-hint != "": Hint {
-        x: 16px; y: parent.height - 63px;
+        x: 16px; y: 74px;
         width: parent.width - 32px; height: 48px;
         text: root.desktop-hint;
     }
