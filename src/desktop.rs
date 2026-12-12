@@ -238,6 +238,25 @@ pub fn foreground(handle: HWND) {
 pub fn clip_menu(handle: HWND, face: RECT, radius: i32) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
     unsafe {
+        // winit normally hides its caption via WM_NCCALCSIZE. With a custom
+        // window region Windows can still paint it on activation.
+        let style = GetWindowLongPtrW(handle, GWL_STYLE) as u32;
+        SetWindowLongPtrW(
+            handle,
+            GWL_STYLE,
+            ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP) as isize,
+        );
+        let extended = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, (extended & !WS_EX_WINDOWEDGE) as isize);
+        SetWindowPos(
+            handle,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
         let region = CreateRoundRectRgn(
             face.left,
             face.top,
