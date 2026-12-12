@@ -30,7 +30,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND},
     System::Threading::CreateMutexW,
-    UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
+    UI::WindowsAndMessaging::{GetForegroundWindow, MB_ICONERROR, MessageBoxW},
 };
 
 slint::include_modules!();
@@ -146,7 +146,9 @@ impl App {
         }
         let panel = (self.panel_open && !self.panel_handle.is_null()).then_some(self.panel_handle);
         let auto_hide = self.prefs.auto_hide;
-        let keep_open = self.workspace.keep_sidebar();
+        let keep_open = self.workspace.keep_sidebar()
+            || (self.sidebar.get_search_active()
+                && unsafe { GetForegroundWindow() } == bar.handle());
         let hidden = match bar.update(auto_hide, panel, keep_open) {
             Ok(hidden) => hidden,
             Err(err) => {
@@ -340,18 +342,15 @@ impl App {
         self.refresh();
     }
 
-    fn refresh(&self) {
+    fn search_edited(&mut self) {
+        self.cancel_label_drag();
+        self.refresh_label_rows();
+    }
+
+    fn refresh_label_rows(&self) {
         let today = Local::now().date_naive();
         let rows = self
-            .prefs
-            .labels
-            .ordered(&self.config.labels)
-            .into_iter()
-            .filter(|label| {
-                self.prefs
-                    .labels
-                    .contains(self.workspace.page, label, today)
-            })
+            .visible_labels(today)
             .map(|label| {
                 let status = self.status(&label.id, label.status);
                 LabelRow {
@@ -374,6 +373,8 @@ impl App {
                 }
             })
             .collect::<Vec<_>>();
+        self.sidebar
+            .set_no_matches(rows.is_empty() && !self.sidebar.get_search_text().trim().is_empty());
         self.sidebar.set_selected(
             rows.iter()
                 .position(|row| self.selected.as_deref() == Some(row.id.as_str()))
@@ -381,6 +382,10 @@ impl App {
         );
         self.sidebar
             .set_labels(sync_model(self.sidebar.get_labels(), rows));
+    }
+
+    fn refresh(&self) {
+        self.refresh_label_rows();
         self.sidebar.set_auto_hide(self.prefs.auto_hide);
         self.sidebar.set_page(self.workspace.page.index());
         self.sidebar.set_show_hidden(self.prefs.labels.show_hidden);
@@ -940,6 +945,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
     sidebar.on_open_settings(|| with_app(App::open_settings));
+    sidebar.on_search_edited(|| with_app(App::search_edited));
     sidebar.on_dismiss_panel(|| with_app(App::close_panel));
     sidebar.window().on_close_requested(|| {
         let _ = slint::quit_event_loop();
@@ -1219,6 +1225,72 @@ mod tests {
     }
 
     #[test]
+    fn live_search_filters_typing_across_pages_and_clears_without_submit() {
+        use slint::platform::{Key, WindowEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(
+            dir.path(),
+            serde_json::json!({"labels":[
+                {"id":"n","title":"项目周报","type":"note"},
+                {"id":"t","title":"周会 ABC"},
+                {"id":"h","title":"周会记录","type":"note"},
+                {"id":"d","title":"周会旧任务"},
+                {"id":"x","title":"购物清单","type":"note"}
+            ]}),
+        );
+        app.prefs
+            .labels
+            .hidden
+            .insert("h".into(), labels::Hidden::Always);
+        app.prefs.labels.trash.insert("d".into());
+        app.prefs.labels.order = vec!["t".into(), "n".into()];
+        app.sidebar
+            .on_search_edited(|| with_app(App::search_edited));
+        app.sidebar
+            .on_change_page(|index| with_app(|app| app.select_page(index)));
+        app.refresh();
+        app.sidebar.show().unwrap();
+        let sidebar = app.sidebar.clone_strong();
+        let bar = sidebar.window();
+        bar.set_size(slint::PhysicalSize::new(216, 515));
+        APP.set(Some(app));
+        let ids = || {
+            sidebar
+                .get_labels()
+                .iter()
+                .map(|row| row.id.to_string())
+                .collect::<Vec<_>>()
+        };
+        let type_key = |text: slint::SharedString| {
+            bar.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            bar.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        assert_eq!(ids(), ["t", "n", "x"]);
+        click(bar, 64., 72.);
+        type_key("周".into());
+        assert_eq!(ids(), ["t", "n"]);
+        type_key("会".into());
+        assert_eq!(ids(), ["t"]);
+        type_key("外".into());
+        assert!(sidebar.get_no_matches());
+        type_key(Key::Backspace.into());
+        assert_eq!(ids(), ["t"]);
+        click(bar, 151., 481.);
+        assert_eq!(ids(), ["d"]);
+        click(bar, 22., 481.);
+        assert_eq!(ids(), ["t"]);
+        click(bar, 183., 72.);
+        assert_eq!(ids(), ["t", "n", "x"]);
+        type_key("a".into());
+        type_key("b".into());
+        assert_eq!(ids(), ["t"]);
+        type_key(Key::Escape.into());
+        assert_eq!(ids(), ["t", "n", "x"]);
+        assert!(sidebar.get_search_text().is_empty());
+        APP.set(None);
+    }
+
+    #[test]
     fn trash_button_requests_confirmation_without_opening_the_note() {
         use std::cell::RefCell;
         let dir = tempfile::tempdir().unwrap();
@@ -1239,15 +1311,15 @@ mod tests {
         app.sidebar.show().unwrap();
         let bar = app.sidebar.window();
         bar.set_size(slint::PhysicalSize::new(216, 515));
-        click(bar, 163., 92.);
+        click(bar, 163., app.sidebar.get_list_y() + 24.);
         assert_eq!(action.take(), "open label");
         app.prefs.labels.trash.insert("label".into());
         app.workspace.page = labels::Page::Trash;
         app.refresh();
-        click(bar, 163., 92.);
+        click(bar, 163., app.sidebar.get_list_y() + 24.);
         assert_eq!(action.take(), "confirm label");
         assert!(app.prefs.labels.trash.contains("label"));
-        click(bar, 53., 92.);
+        click(bar, 53., app.sidebar.get_list_y() + 24.);
         assert_eq!(action.take(), "open label");
     }
 

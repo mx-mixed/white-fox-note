@@ -123,17 +123,25 @@ impl Workspace {
 }
 
 impl App {
-    pub(super) fn visible_label_ids(&self) -> Vec<String> {
-        let today = Local::now().date_naive();
+    pub(super) fn visible_labels(
+        &self,
+        today: NaiveDate,
+    ) -> impl Iterator<Item = &crate::config::Label> {
+        let query = self.sidebar.get_search_text().trim().to_lowercase();
         self.prefs
             .labels
             .ordered(&self.config.labels)
             .into_iter()
-            .filter(|label| {
+            .filter(move |label| {
                 self.prefs
                     .labels
                     .contains(self.workspace.page, label, today)
+                    && (query.is_empty() || label.title.to_lowercase().contains(&query))
             })
+    }
+
+    pub(super) fn visible_label_ids(&self) -> Vec<String> {
+        self.visible_labels(Local::now().date_naive())
             .map(|label| label.id.clone())
             .collect()
     }
@@ -668,6 +676,7 @@ impl App {
                 }
                 self.workspace.reveal_until = Some(Instant::now() + Duration::from_secs(3));
                 self.checked_reset_minute = None;
+                self.sidebar.invoke_reset_search();
                 self.select_label(&id, None, true);
                 self.sidebar.invoke_reveal_last();
             }
@@ -983,6 +992,7 @@ impl App {
                 if let Some((id, _, _)) = active.get(index) {
                     if action == 0 {
                         self.workspace.page = Page::Home;
+                        self.sidebar.invoke_reset_search();
                         self.select_label(id, None, false);
                     } else if !self.status_update_running(id) {
                         self.check_scheduled_resets();

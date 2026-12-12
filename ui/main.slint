@@ -292,6 +292,19 @@ export component Sidebar inherits Window {
     in property <bool> locked;
     in property <bool> nav-alarm;
     in property <bool> settings-open;
+    out property <string> search-text: query.text;
+    out property <bool> search-active: query.has-focus;
+    in property <bool> no-matches;
+    callback search-edited();
+    public function reset-search() {
+        query.text = "";
+        labels-view.content-y = 0px;
+    }
+    function clear-search() {
+        root.reset-search();
+        root.search-edited();
+        query.focus();
+    }
     in property <string> drag-source;
     in property <string> dragging-label;
     in property <int> drop-slot: -1;
@@ -384,9 +397,50 @@ export component Sidebar inherits Window {
             }
         }
     }
-    Rectangle { x: 16px; y: 55px; width: parent.width - 32px; height: 1px; background: #c6c5bc; }
+    Rectangle {
+        x: 16px; y: 55px; width: parent.width - 34px; height: 34px;
+        background: query.has-focus ? white : #fffefaf0;
+        border-radius: 9px; border-width: 1px;
+        border-color: query.has-focus ? #b3810b : #2725202b;
+        Symbol {
+            x: 9px; y: 9px; size: 16px; ink: #69675e;
+            glyph: "M 17 10 A 7 7 0 1 1 3 10 A 7 7 0 1 1 17 10 M 15 15 L 21 21";
+        }
+        query := TextInput {
+            x: 32px; y: 0px; width: parent.width - (self.text == "" ? 34px : 62px); height: parent.height;
+            accessible-label: "搜索标签"; single-line: true; vertical-alignment: center;
+            color: #26241e; font-size: 13px;
+            selection-background-color: #ffe59a; selection-foreground-color: #26241e;
+            edited => {
+                labels-view.content-y = 0px;
+                root.search-edited();
+            }
+            key-pressed(event) => {
+                if event.text == Key.Escape && self.preedit-text == "" && self.text != "" {
+                    root.clear-search();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        if query.text == "" && query.preedit-text == "": Text {
+            x: query.x; width: query.width; height: parent.height;
+            text: "搜索标签"; font-size: 13px; color: #79776e; vertical-alignment: center;
+        }
+        TouchArea {
+            x: 0px; y: 0px; width: query.x; height: parent.height;
+            mouse-cursor: text; clicked => { query.focus(); }
+        }
+        if query.text != "": Tap {
+            x: parent.width - 29px; y: 4px; width: 26px; height: 26px;
+            label: "清空搜索"; border-radius: 7px;
+            background: self.hovered || self.focused ? #ebe7de : transparent;
+            Symbol { x: 5px; y: 5px; size: 16px; glyph: Glyph.close; ink: #5b594f; }
+            clicked => { root.clear-search(); }
+        }
+    }
     labels-view := ScrollView {
-        x: 10px; y: 68px;
+        x: 10px; y: 100px;
         width: parent.width - 20px; height: max(0px, parent.height - self.y - Footer.height - 12px);
         content-width: self.width;
         content-height: max(self.visible-height, label-list.preferred-height + 3px);
@@ -394,6 +448,14 @@ export component Sidebar inherits Window {
             width: labels-view.content-width;
             height: labels-view.content-height;
             clicked => { root.dismiss-panel(); }
+        }
+        if root.no-matches: Rectangle {
+            x: 6px; y: 0px; width: labels-view.visible-width - 18px; height: 38px;
+            background: #fffefae6; border-radius: 7px;
+            Text {
+                text: "没有匹配的标签"; color: #635f55; font-size: 12px;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
         }
         label-list := VerticalLayout {
             alignment: start;
