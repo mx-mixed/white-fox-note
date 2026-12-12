@@ -8,9 +8,26 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, CommDlgExtendedError,
-};
+
+fn color_hex(color: Color) -> slint::SharedString {
+    format!(
+        "#{:02X}{:02X}{:02X}",
+        color.red(),
+        color.green(),
+        color.blue()
+    )
+    .into()
+}
+
+fn parse_hex(text: &str) -> Option<Color> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(digits, 16).ok()?.to_be_bytes();
+    Some(Color::from_rgb_u8(r, g, b))
+}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
@@ -109,7 +126,10 @@ pub(super) fn connect(panel: &Panel) {
             app.save_background();
         })
     });
-    panel.on_background_custom(|| with_app(App::pick_color));
+    // These callbacks run while editing a local draft, without borrowing App
+    // or starting a nested native dialog loop on Slint's event thread.
+    panel.on_format_color(color_hex);
+    panel.on_parse_color(|text| parse_hex(&text).unwrap_or_default());
     panel.on_background_browse(|| with_app(App::pick_photo));
     panel.on_background_mode(|index| {
         with_app(|app| {
@@ -138,8 +158,7 @@ impl App {
         self.sidebar.set_wallpaper_dark(dark);
         self.sidebar.set_wallpaper_fit(bg.fit as i32);
         self.panel.set_background_color_value(color);
-        self.panel
-            .set_background_hex(format!("#{r:02X}{g:02X}{b:02X}").into());
+        self.panel.set_background_hex(color_hex(color));
         self.panel.set_background_dark(dark);
         self.panel.set_background_image(bg.image);
         self.panel.set_background_fit(bg.fit as i32);
@@ -221,31 +240,6 @@ impl App {
                 .set_background_error("无法打开图片选择窗口".into()),
         }
     }
-
-    fn pick_color(&mut self) {
-        let [r, g, b] = self.prefs.background.color;
-        let mut custom = [0xffffff; 16];
-        let mut dialog = CHOOSECOLORW {
-            lStructSize: size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner: self.panel_handle,
-            rgbResult: u32::from_le_bytes([r, g, b, 0]),
-            lpCustColors: custom.as_mut_ptr(),
-            Flags: CC_FULLOPEN | CC_RGBINIT,
-            ..Default::default()
-        };
-        let chosen = unsafe { ChooseColorW(&mut dialog) };
-        if let Some(click) = &self.click_away {
-            click.take_dismissal();
-        }
-        if chosen != 0 {
-            let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
-            self.prefs.background.color = [r, g, b];
-            self.save_background();
-        } else if unsafe { CommDlgExtendedError() } != 0 {
-            self.panel
-                .set_background_error("无法打开颜色选择窗口".into());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -256,6 +250,112 @@ mod tests {
         tests::{click, test_app},
     };
     use slint::{ComponentHandle, PhysicalSize};
+
+    #[test]
+    fn hex_input_only_accepts_opaque_rgb() {
+        for (input, canonical) in [
+            ("  #00aAfF ", "#00AAFF"),
+            ("123456", "#123456"),
+            ("#000000", "#000000"),
+            ("ffffff", "#FFFFFF"),
+        ] {
+            assert_eq!(color_hex(parse_hex(input).unwrap()), canonical);
+        }
+        for invalid in [
+            "",
+            "#",
+            "#bbb",
+            "12345g",
+            "+12345",
+            "##112233",
+            "#fff000ff",
+            "汉字",
+        ] {
+            assert_eq!(parse_hex(invalid), None);
+        }
+    }
+
+    #[test]
+    fn inline_color_editor_cancels_and_commits_in_both_background_modes() {
+        use slint::platform::{Key, WindowEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path(), serde_json::json!({"labels":[]}));
+        app.load_background();
+        connect(&app.panel);
+        app.open_settings();
+        let panel = app.panel.clone_strong();
+        let win = panel.window();
+        win.set_size(PhysicalSize::new(368, crate::SETTINGS_HEIGHT as u32));
+        APP.set(Some(app));
+        let key = |text: slint::SharedString| {
+            win.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            win.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        click(win, 80., 151.);
+        click(win, 298., 318.);
+        assert!(panel.get_picking_color());
+        click(win, 184., 269.);
+        click(win, 184., 162.);
+        assert_eq!(panel.get_background_hex(), "#DEDDD7");
+        click(win, 85., 380.);
+        assert!(!panel.get_picking_color());
+        assert!(!dir.path().join("preferences.json").exists());
+        click(win, 110., 165.);
+        assert!(panel.get_picking_color());
+        click(win, 184., 269.);
+        click(win, 184., 162.);
+        click(win, 280., 380.);
+        assert!(!panel.get_picking_color());
+        let saved = || -> Preferences {
+            serde_json::from_slice(&std::fs::read(dir.path().join("preferences.json")).unwrap())
+                .unwrap()
+        };
+        let [r, g, b] = saved().background.color;
+        assert!((63..=64).contains(&r) && (127..=128).contains(&g) && g == b);
+
+        click(win, 199., 94.);
+        click(win, 288., 255.);
+        click(win, 298., 318.);
+        assert!(panel.get_picking_color());
+        click(win, 241., 317.);
+        key(Key::End.into());
+        for _ in 0..7 {
+            key(Key::Backspace.into());
+        }
+        for c in ["1", "2", "a", "b"] {
+            key(c.into());
+        }
+        click(win, 280., 380.);
+        assert!(panel.get_picking_color());
+        assert_eq!(saved().background.color, [r, g, b]);
+        key("c".into());
+        key("d".into());
+        let preview = win.take_snapshot().unwrap().as_slice()[317 * 368 + 46];
+        assert_eq!([preview.r, preview.g, preview.b], [18, 171, 205]);
+        key(Key::Return.into());
+        assert!(!panel.get_picking_color());
+        assert_eq!(panel.get_background_hex(), "#12ABCD");
+        assert_eq!(saved().background.color, [18, 171, 205]);
+        assert!(saved().background.image);
+        assert_eq!(saved().background.fit, Fit::Tile);
+        click(win, 298., 318.);
+        click(win, 26., 29.);
+        assert!(!panel.get_picking_color() && panel.get_background_open());
+        click(win, 298., 318.);
+        win.take_snapshot().unwrap();
+        click(win, 205., 317.);
+        key(Key::Backspace.into());
+        key(Key::Escape.into());
+        assert!(!panel.get_picking_color() && panel.get_background_open());
+        assert_eq!(panel.get_background_hex(), "#12ABCD");
+        click(win, 298., 318.);
+        click(win, 184., 162.);
+        with_app(App::close_panel);
+        with_app(App::open_settings);
+        assert!(!panel.get_picking_color() && !panel.get_background_open());
+        assert_eq!(saved().background.color, [18, 171, 205]);
+        APP.set(None);
+    }
 
     #[test]
     fn sidebar_fit_modes_preserve_crop_stretch_and_tile() {

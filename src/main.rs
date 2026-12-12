@@ -305,6 +305,7 @@ impl App {
         self.shown_result = None;
         self.panel.invoke_dismiss_colors();
         self.panel.set_background_open(false);
+        self.panel.set_picking_color(false);
         self.panel.set_settings(true);
         self.refresh();
         self.open_panel(PanelAnchor::SidebarBottom);

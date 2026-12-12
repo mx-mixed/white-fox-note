@@ -28,6 +28,124 @@ component Choice inherits Tap {
     }
 }
 
+component Marker inherits Rectangle {
+    width: 16px; height: 16px; border-radius: 8px;
+    border-width: 1px; border-color: #0009;
+    Rectangle {
+        x: 1px; y: 1px; width: 14px; height: 14px;
+        border-radius: 7px; border-width: 2px; border-color: white;
+    }
+}
+
+export component BackgroundColorEditor inherits FocusScope {
+    in property <color> base;
+    pure callback format-color(color) -> string;
+    pure callback parse-color(string) -> color;
+    callback picked(color);
+    callback cancel();
+
+    // Keep HSV coordinates separately so dragging through white or black
+    // doesn't lose the hue. Only a confirmed RGB value leaves this view.
+    private property <float> hue: root.base.to-hsv().hue;
+    private property <float> saturation: root.base.to-hsv().saturation;
+    private property <float> brightness: root.base.to-hsv().value;
+    private property <color> draft: root.parse-color(hex.text);
+    private property <bool> valid: root.draft.alpha > 0;
+    function update-hex() {
+        hex.text = root.format-color(Colors.hsv(root.hue, root.saturation, root.brightness));
+    }
+    function apply() { if root.valid { root.picked(root.draft); } }
+    init => { self.focus(); }
+    key-pressed(event) => {
+        if event.text == Key.Escape { root.cancel(); return accept; }
+        if event.text == Key.Return { root.apply(); return accept; }
+        return reject;
+    }
+
+    field := Rectangle {
+        x: 6px; y: 5px; width: parent.width - 12px; height: max(1px, parent.height - 166px);
+        background: @linear-gradient(90deg, white, Colors.hsv(root.hue, 1, 1));
+        border-radius: 10px;
+        Rectangle { background: @linear-gradient(0deg, black, #0000); border-radius: 10px; }
+        Marker {
+            x: parent.width * root.saturation - self.width / 2;
+            y: parent.height * (1 - root.brightness) - self.height / 2;
+        }
+        TouchArea {
+            mouse-cursor: crosshair;
+            function choose() {
+                root.saturation = clamp(self.mouse-x / self.width, 0, 1);
+                root.brightness = 1 - clamp(self.mouse-y / self.height, 0, 1);
+                root.update-hex();
+            }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.focus(); self.choose();
+                }
+            }
+            moved => { if self.pressed { self.choose(); } }
+        }
+    }
+    spectrum := Rectangle {
+        x: field.x; y: field.y + field.height + 21px; width: field.width; height: 14px;
+        border-radius: 7px;
+        background: @linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+        Marker {
+            x: parent.width * root.hue / 360 - self.width / 2; y: -1px;
+            background: Colors.hsv(root.hue, 1, 1);
+        }
+        TouchArea {
+            y: -8px; height: parent.height + 16px; mouse-cursor: pointer;
+            function choose() {
+                root.hue = clamp(self.mouse-x / self.width, 0, 1) * 360;
+                root.update-hex();
+            }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.focus(); self.choose();
+                }
+            }
+            moved => { if self.pressed { self.choose(); } }
+        }
+    }
+    Rectangle {
+        x: field.x; y: spectrum.y + 34px; width: field.width; height: 44px;
+        border-radius: 8px; background: #fffdf9;
+        border-width: 1px; border-color: !root.valid ? #ba3939 : hex.has-focus ? #ac863e : #dcd7cd;
+        Rectangle {
+            x: 7px; y: 6px; width: 58px; height: 32px; border-radius: 5px;
+            background: root.valid ? root.draft : root.base;
+            border-width: 1px; border-color: #25252026;
+        }
+        hex := TextInput {
+            x: 76px; height: parent.height; width: parent.width - 86px;
+            accessible-label: "十六进制颜色"; single-line: true;
+            text: root.format-color(root.base); vertical-alignment: center;
+            color: #2a2720; font-size: 16px;
+            edited => {
+                if root.valid {
+                    root.hue = root.draft.to-hsv().hue;
+                    root.saturation = root.draft.to-hsv().saturation;
+                    root.brightness = root.draft.to-hsv().value;
+                }
+            }
+            accepted => { root.apply(); }
+        }
+    }
+    HorizontalLayout {
+        x: field.x; y: spectrum.y + 96px; width: field.width; height: 40px; spacing: 10px;
+        Choice { label: "取消"; horizontal-stretch: 1; clicked => { root.cancel(); } }
+        Choice {
+            label: "确定"; selected: true; accessible-enabled: root.valid;
+            opacity: root.valid ? 1 : 0.45; horizontal-stretch: 1;
+            clicked => {
+                if root.valid { root.apply(); }
+                else { hex.focus(); }
+            }
+        }
+    }
+}
+
 struct Placement { title: string, hint: string }
 struct Preset { name: string, value: color }
 

@@ -1,4 +1,4 @@
-import { BackgroundSettings, Wallpaper } from "background.slint";
+import { BackgroundSettings, BackgroundColorEditor, Wallpaper } from "background.slint";
 import { Tap, Glyph, Symbol } from "shared.slint";
 import { AlarmButtonRow, ControlRow, ActionDetails, TaskRow, StatusOption, CronRow, TaskForm } from "task-model.slint";
 export { AlarmButtonRow, ControlRow, ActionDetails, TaskRow, StatusOption, CronRow, TaskForm }
@@ -842,7 +842,9 @@ export component Panel inherits Window {
     in property <string> background-error;
     callback background-source(bool);
     callback background-preset(color);
-    callback background-custom();
+    in-out property <bool> picking-color;
+    pure callback format-color(color) -> string;
+    pure callback parse-color(string) -> color;
     callback background-browse();
     callback background-mode(int);
     callback background-reset();
@@ -920,7 +922,8 @@ export component Panel inherits Window {
         if !root.task-editing: Text {
             x: root.showing-background ? 49px : 16px;
             width: parent.width - (root.showing-background ? 100px : root.settings ? 68px : 178px); height: parent.height;
-            text: root.showing-background ? "侧栏背景" : root.settings ? "设置" : root.heading;
+            text: root.showing-background ? (root.picking-color ? "自定义颜色" : "侧栏背景")
+                : root.settings ? "设置" : root.heading;
             color: root.header-ink;
             font-size: 19px; font-weight: 720;
             vertical-alignment: center;
@@ -936,7 +939,11 @@ export component Panel inherits Window {
         }
         if root.showing-background: ToolbarIcon {
             x: 10px; y: 14px; glyph: Glyph.back; ink: root.header-ink;
-            label: "返回设置"; clicked => { root.background-open = false; }
+            label: root.picking-color ? "返回侧栏背景" : "返回设置";
+            clicked => {
+                if root.picking-color { root.picking-color = false; }
+                else { root.background-open = false; }
+            }
             hint(text) => { root.header-hint = text; }
         }
         if root.task-editing && !root.task-form-open: Rectangle {
@@ -1010,7 +1017,15 @@ export component Panel inherits Window {
     }
     public function dismiss-colors() { colors.close(); }
 
-    if root.showing-background: BackgroundSettings {
+    if root.showing-background && root.picking-color: BackgroundColorEditor {
+        x: 16px; y: 76px; width: parent.width - 32px; height: max(0px, parent.height - self.y - 8px);
+        base: root.background-color-value;
+        format-color(value) => { return root.format-color(value); }
+        parse-color(text) => { return root.parse-color(text); }
+        cancel => { root.picking-color = false; }
+        picked(value) => { root.picking-color = false; root.background-preset(value); }
+    }
+    if root.showing-background && !root.picking-color: BackgroundSettings {
         x: 16px; y: 76px; width: parent.width - 32px; height: max(0px, parent.height - self.y - 8px);
         photo: root.background-image;
         base: root.background-color-value;
@@ -1022,7 +1037,7 @@ export component Panel inherits Window {
         error: root.background-error;
         source-changed(value) => { root.background-source(value); }
         picked(value) => { root.background-preset(value); }
-        custom => { root.background-custom(); }
+        custom => { root.picking-color = true; }
         browse => { root.background-browse(); }
         mode-changed(value) => { root.background-mode(value); }
         reset => { root.background-reset(); }
