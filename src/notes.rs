@@ -872,7 +872,7 @@ mod tests {
         let ui = crate::Panel::new().unwrap();
         ui.window().set_size(slint::PhysicalSize::new(368, 615));
         ui.set_note(true);
-        ui.set_editing(true);
+        ui.set_editing(editor.editing);
         editor.bind(&ui);
         ui
     }
@@ -1084,6 +1084,31 @@ mod tests {
         drop(editor);
         let restored = Editor::open("box".into(), directory.path(), host.0, false).unwrap();
         assert_eq!(restored.control.text(), "- [x] 清单");
+    }
+
+    #[test]
+    fn click_checkbox_in_fresh_view_and_close_before_next_poll() {
+        use slint::ComponentHandle;
+        let host = Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let id = "check";
+        let mut writer = Editor::open(id.into(), dir.path(), host.0, true).unwrap();
+        writer.control.replace_text("- [ ] 读书\n- [x] 散步");
+        writer.save().unwrap();
+        drop(writer);
+        let mut viewer = Editor::open(id.into(), dir.path(), host.0, false).unwrap();
+        let ui = bind_panel(&mut viewer);
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(368, 515));
+        assert!(!ui.get_editing() && ui.get_md_read_only());
+        let (x, y) = viewer.preview.as_ref().unwrap().checkbox_point().unwrap();
+        crate::tests::click(ui.window(), 12. + x, ui.get_note_body_top() + y);
+        viewer.save().unwrap();
+        assert_eq!(viewer.document.markdown, "- [x] 读书\n- [x] 散步");
+        ui.hide().unwrap();
+        drop(viewer);
+        let restored = Editor::open(id.into(), dir.path(), host.0, false).unwrap();
+        assert_eq!(restored.document.markdown, "- [x] 读书\n- [x] 散步");
     }
 
     #[test]

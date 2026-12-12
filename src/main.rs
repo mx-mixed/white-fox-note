@@ -1082,22 +1082,64 @@ mod tests {
         }
     }
 
-    #[test]
-    fn settings_and_quit_are_clickable_on_the_same_horizontal_line() {
+    pub(crate) fn click(window: &slint::Window, x: f32, y: f32) {
         use slint::{
-            LogicalPosition, PhysicalSize,
+            LogicalPosition,
             platform::{PointerEventButton, WindowEvent},
         };
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    #[test]
+    fn creation_buttons_and_header_palette_respond_to_pointer_input() {
+        use slint::PhysicalSize;
+        use std::cell::Cell;
+        let directory = tempfile::tempdir().unwrap();
+        let app = test_app(directory.path(), serde_json::json!({"labels":[]}));
+        let added = Rc::new(Cell::new(None));
+        let color = Rc::new(Cell::new(None));
+        app.sidebar.on_add_label({
+            let added = added.clone();
+            move |task| added.set(Some(task))
+        });
+        app.panel.on_change_color({
+            let color = color.clone();
+            move |index| color.set(Some(index))
+        });
+        app.sidebar.show().unwrap();
+        let bar = app.sidebar.window();
+        bar.set_size(PhysicalSize::new(216, 600));
+        click(bar, 60., 68.);
+        assert_eq!(added.take(), Some(false));
+        click(bar, 155., 68.);
+        assert_eq!(added.take(), Some(true));
+
+        app.panel.set_note(true);
+        app.panel.show().unwrap();
+        let panel = app.panel.window();
+        panel.set_size(PhysicalSize::new(368, 515));
+        for (is_note, editing) in [(true, false), (true, true), (false, true)] {
+            app.panel.set_note(is_note);
+            app.panel.set_editing(editing);
+            click(panel, 229., 30.);
+            click(panel, 259., 74.);
+            assert_eq!(color.take(), Some(4));
+        }
+        app.panel.set_read_only(true);
+        click(panel, 229., 30.);
+        click(panel, 259., 74.);
+        assert_eq!(color.take(), None);
+    }
+
+    #[test]
+    fn settings_and_quit_are_clickable_on_the_same_horizontal_line() {
+        use slint::{PhysicalSize, platform::WindowEvent};
         use std::cell::Cell;
         use windows_sys::Win32::Foundation::RECT;
-
-        let click = |window: &slint::Window, x, y| {
-            let position = LogicalPosition::new(x, y);
-            let button = PointerEventButton::Left;
-            window.dispatch_event(WindowEvent::PointerMoved { position });
-            window.dispatch_event(WindowEvent::PointerPressed { position, button });
-            window.dispatch_event(WindowEvent::PointerReleased { position, button });
-        };
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(directory.path(), serde_json::json!({"labels":[]}));
         let opened = Rc::new(Cell::new(false));
