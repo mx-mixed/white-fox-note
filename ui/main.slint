@@ -1,22 +1,11 @@
-import { CheckBox, LineEdit, ScrollView, TextEdit } from "std-widgets.slint";
+import { Tap, Glyph, Symbol } from "shared.slint";
+import { AlarmButtonRow, ControlRow, ActionDetails, TaskRow, StatusOption, CronRow, TaskForm } from "task-model.slint";
+export { AlarmButtonRow, ControlRow, ActionDetails, TaskRow, StatusOption, CronRow, TaskForm }
+import { TaskOverview, TaskFields, ScheduleSheet } from "task-editor.slint";
+import { LineEdit, ScrollView } from "std-widgets.slint";
 import { MarkdownEditor, MdBlockView, MdRun, MdDeco, MdCaret, MdSelRect, MdTheme, MdImage, MdLinkPopup, MdMenuItem } from "markdown/markdown_editor.slint";
 
 export struct LabelRow { id: string, title: string, status: string, tone: color, palette: int, alarm: bool, hidden: bool }
-export struct AlarmButtonRow { id: string, label: string }
-export struct ControlRow { id: string, row: int, column: int, text: string, hover: string, button: bool }
-export struct ActionDetails { busy: bool, feedback: string, image: image, has-image: bool }
-export struct TaskRow {
-    id: string, title: string, state: string, tone: color, running: bool, has-result: bool,
-    plugin: bool, alarm: bool, alarm-id: string, buttons: [AlarmButtonRow], alarm-result: ActionDetails,
-    controls: [ControlRow], control-rows: int, control-columns: int, control-result: ActionDetails
-}
-export struct StatusOption { title: string, tone: color }
-export struct CronRow { expression: string, next: string }
-export struct TaskForm {
-    title: string, program: string, arguments: string, cwd: string,
-    update-status: bool, complete-on-start: bool, counts: bool
-}
-
 component FoxMark inherits Rectangle {
     width: 32px;
     height: 32px;
@@ -35,35 +24,6 @@ component FoxMark inherits Rectangle {
         viewbox-width: 20; viewbox-height: 22;
         fill: #fffaeb;
         commands: "M 4 10 L 9 13 L 7 15 L 4 13 Z M 16 10 L 11 13 L 13 15 L 16 13 Z";
-    }
-}
-
-component Tap inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    out property <bool> hovered: hit.has-hover;
-    out property <bool> focused: keys.has-focus;
-    callback clicked();
-    callback pointer-action(PointerEvent);
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
-    keys := FocusScope {
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " {
-                root.clicked();
-                return accept;
-            }
-            return reject;
-        }
-    }
-    hit := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        pointer-event(event) => { root.pointer-action(event); }
-        clicked => { keys.focus(); root.clicked(); }
     }
 }
 
@@ -94,32 +54,6 @@ component IconButton inherits Tap {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-}
-
-global Glyph {
-    out property <string> menu: "M 4 6 H 20 M 4 12 H 20 M 4 18 H 20";
-    out property <string> eye: "M 2 12 Q 12 0 22 12 Q 12 24 2 12 Z M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12 Z";
-    out property <string> eye-off: "M 3 3 L 21 21 M 7 7 Q 14 4 22 12 Q 20 15 17 17 M 3 12 Q 4 10 6 9 M 8 17 Q 11 19 14 18";
-    out property <string> pin: "M 9 3 H 17 M 10 4 L 9 10 L 5 14 H 19 L 15 10 L 16 4 M 12 14 V 22";
-    out property <string> lock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 V 11 M 12 15 V 18";
-    out property <string> unlock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 M 12 15 V 18";
-    out property <string> plus: "M 12 4 V 20 M 4 12 H 20";
-    out property <string> more: "M 4 11 A 1 1 0 1 1 4 13 A 1 1 0 1 1 4 11 M 12 11 A 1 1 0 1 1 12 13 A 1 1 0 1 1 12 11 M 20 11 A 1 1 0 1 1 20 13 A 1 1 0 1 1 20 11";
-    out property <string> home: "M 2 11 L 12 3 L 22 11 M 5 10 V 21 H 10 V 15 H 14 V 21 H 19 V 10";
-    out property <string> notes: "M 5 3 H 20 V 21 H 5 Z M 3 7 H 7 M 3 12 H 7 M 3 17 H 7 M 10 8 H 17 M 10 12 H 17 M 10 16 H 15";
-    out property <string> tasks: "M 3 6 L 5 8 L 8 4 M 3 13 L 5 15 L 8 11 M 3 20 L 5 22 L 8 18 M 11 6 H 21 M 11 13 H 21 M 11 20 H 21";
-    out property <string> trash: "M 3 6 H 21 M 8 6 V 3 H 16 V 6 M 6 6 L 7 21 H 17 L 18 6 M 10 10 V 17 M 14 10 V 17";
-    out property <string> settings: "M 3 6 H 21 M 3 12 H 21 M 3 18 H 21 M 8 3 V 9 M 15 9 V 15 M 9 15 V 21";
-    out property <string> edit: "M 5 16 L 4 21 L 9 20 L 21 8 L 16 3 Z M 13 6 L 18 11 M 5 16 L 9 20";
-    out property <string> close: "M 5 5 L 19 19 M 5 19 L 19 5";
-    out property <string> link: "M 8 13 L 13 8 M 6 16 L 4 18 Q 2 20 4 22 Q 6 24 8 22 L 13 17 Q 15 15 13 13 M 11 11 Q 9 9 11 7 L 16 2 Q 18 0 20 2 Q 22 4 20 6 L 18 8";
-    out property <string> file: "M 5 3 H 14 L 19 8 V 21 H 5 Z M 14 3 V 8 H 19 M 8 13 H 16 M 8 17 H 16";
-    out property <string> picture: "M 3 4 H 21 V 20 H 3 Z M 3 17 L 8 12 L 12 17 L 16 13 L 21 18 M 16 8 H 17";
-    out property <string> bullets: "M 3 6 H 5 M 3 12 H 5 M 3 18 H 5 M 8 6 H 21 M 8 12 H 21 M 8 18 H 21";
-    out property <string> numbered: "M 3 5 L 5 3 V 9 M 3 9 H 7 M 3 13 Q 7 11 7 14 L 3 18 H 7 M 11 6 H 21 M 11 16 H 21";
-    out property <string> check: "M 3 4 H 21 V 20 H 3 Z M 7 12 L 10 15 L 17 8";
-    out property <string> source: "M 8 7 L 3 12 L 8 17 M 16 7 L 21 12 L 16 17 M 14 5 L 10 19";
-    out property <string> split-horizontal: "M 3 4 H 21 V 20 H 3 Z M 3 12 H 21 M 7 8 H 17 M 7 16 H 14";
 }
 
 struct Swatch { name: string, accent: color, ink: color }
@@ -240,7 +174,39 @@ export component LabelPreview inherits Window {
 }
 
 global Footer {
-    out property <length> center-from-bottom: 29px;
+    out property <length> height: 65px;
+    out property <length> center-from-bottom: self.height / 2;
+}
+
+component NavTab inherits Tap {
+    in property <string> glyph;
+    in property <bool> selected;
+    in property <bool> alarm;
+    in property <bool> blink;
+    private property <color> ink: root.alarm && root.blink ? #c52c34 : root.selected ? #35260d : #64686d;
+    horizontal-stretch: 1;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    Rectangle {
+        x: (parent.width - self.width) / 2; y: 9px;
+        width: 36px; height: 27px; border-radius: 14px;
+        background: root.alarm && root.blink ? #ffdbdd : root.selected ? #ffd460 : root.hovered ? #efefee : transparent;
+        border-width: root.focused && !root.selected ? 1px : 0px;
+        border-color: #9b8a6a;
+        Symbol {
+            x: 8px; y: 3.5px; size: 20px;
+            glyph: root.glyph; ink: root.ink; stroke-width: root.selected ? 2.25px : 1.75px;
+        }
+        if root.alarm: Rectangle {
+            x: 25px; y: 0px; width: 10px; height: 10px;
+            border-radius: 5px; background: #d83b3f; border-width: 1.5px; border-color: white;
+        }
+    }
+    Text {
+        y: 38px; height: 18px; width: parent.width;
+        text: root.label; color: root.ink; font-size: 11px; font-weight: root.selected ? 650 : 500;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
 }
 
 component NoteTool inherits Tap {
@@ -391,7 +357,7 @@ export component Sidebar inherits Window {
     Rectangle { x: 16px; y: 55px; width: parent.width - 32px; height: 1px; background: #c6c5bc; }
     labels-view := ScrollView {
         x: 10px; y: 68px;
-        width: parent.width - 20px; height: max(0px, parent.height - self.y - 84px);
+        width: parent.width - 20px; height: max(0px, parent.height - self.y - Footer.height - 12px);
         content-width: self.width;
         content-height: max(self.visible-height, label-list.preferred-height + 3px);
         TouchArea {
@@ -443,26 +409,24 @@ export component Sidebar inherits Window {
         }
     }
     Rectangle {
-        x: 16px; y: parent.height - 57px;
-        width: parent.width - 32px; height: 1px;
-        background: #c6c5bc;
-    }
-    HorizontalLayout {
-        x: 15px; y: parent.height - Footer.center-from-bottom - self.height / 2;
-        width: parent.width - 30px; height: 34px; spacing: 4px;
-        ToolbarIcon { glyph: Glyph.home; label: "主页"; active: root.page == 0; alert: root.nav-alarm && root.blink;
-            clicked => { root.change-page(0); } hint(text) => { root.hint = text; } }
-        ToolbarIcon { glyph: Glyph.notes; label: "记事本"; active: root.page == 1;
-            clicked => { root.change-page(1); } hint(text) => { root.hint = text; } }
-        ToolbarIcon { glyph: Glyph.tasks; label: "任务"; active: root.page == 2; alert: root.nav-alarm && root.blink;
-            clicked => { root.change-page(2); } hint(text) => { root.hint = text; } }
-        ToolbarIcon { glyph: Glyph.trash; label: "垃圾箱"; active: root.page == 3;
-            clicked => { root.change-page(3); } hint(text) => { root.hint = text; } }
-        ToolbarIcon { glyph: Glyph.settings; label: "设置"; active: root.settings-open;
-            clicked => { root.open-settings(); } hint(text) => { root.hint = text; } }
+        y: parent.height - Footer.height; height: Footer.height; background: white;
+        Rectangle { height: 1px; background: #dbdcdd; }
+        HorizontalLayout {
+            padding-left: 2px; padding-right: 2px;
+            NavTab { glyph: Glyph.home; label: "主页"; selected: root.page == 0 && !root.settings-open;
+                alarm: root.nav-alarm; blink: root.blink; clicked => { root.change-page(0); } }
+            NavTab { glyph: Glyph.notes; label: "记事本"; selected: root.page == 1 && !root.settings-open;
+                clicked => { root.change-page(1); } }
+            NavTab { glyph: Glyph.tasks; label: "任务"; selected: root.page == 2 && !root.settings-open;
+                alarm: root.nav-alarm; blink: root.blink; clicked => { root.change-page(2); } }
+            NavTab { glyph: Glyph.trash; label: "垃圾箱"; selected: root.page == 3 && !root.settings-open;
+                clicked => { root.change-page(3); } }
+            NavTab { glyph: Glyph.settings; label: "设置"; selected: root.settings-open;
+                clicked => { root.open-settings(); } }
+        }
     }
     if root.hint != "": Hint {
-        x: 16px; y: parent.height - 84px;
+        x: 16px; y: parent.height - Footer.height - 26px;
         width: parent.width - 32px; height: 23px;
         text: root.hint;
     }
@@ -665,7 +629,7 @@ export component Panel inherits Window {
     title: "白狐标签 · 详情";
     no-frame: true;
     always-on-top: true;
-    background: #efede7;
+    background: root.task-editing ? #f7f7f6 : #efede7;
     default-font-family: "Microsoft YaHei UI";
     preferred-width: 368px;
     preferred-height: 454px;
@@ -683,7 +647,12 @@ export component Panel inherits Window {
     in property <bool> task-form-open;
     in-out property <TaskForm> task-form;
     in property <int> completion-mode;
-    in property <string> completion-count;
+    in property <int> completion-count;
+    in property <bool> creating-task;
+    in property <string> schedule-summary;
+    in property <bool> plan-open;
+    private property <bool> task-editing: root.editing && !root.note && !root.settings;
+    private property <bool> task-detail: root.task-editing && root.task-form-open;
     in property <bool> auto-hide;
     in property <bool> blink;
     in property <string> heading;
@@ -717,8 +686,9 @@ export component Panel inherits Window {
     callback edit-task(string);
     callback cancel-task();
     callback save-task(TaskForm);
-    callback browse-task();
-    callback change-completion(int, string);
+    callback browse-task(bool);
+    callback change-completion(int, int);
+    callback show-plan(bool);
     callback edit-cron(int, string);
     callback remove-cron(int);
     callback add-cron();
@@ -733,9 +703,9 @@ export component Panel inherits Window {
     }
     Rectangle {
         x: 1px; y: 1px;
-        width: parent.width - 2px; height: 63px;
+        width: parent.width - 2px; height: root.task-editing ? 53px : 63px;
         background: root.settings ? #ffe28b : Palette.colors[root.palette].accent;
-        Text {
+        if !root.task-editing: Text {
             x: 16px;
             width: parent.width - (root.settings ? 68px : 178px); height: parent.height;
             text: root.settings ? "设置" : root.heading;
@@ -752,14 +722,37 @@ export component Panel inherits Window {
                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.left { root.begin-drag(); }
             }
         }
+        if root.task-editing && !root.task-form-open: Rectangle {
+            x: 14px; y: 10px; width: max(0px, parent.width - 186px); height: 33px;
+            border-radius: 6px;
+            background: name.has-focus ? white : transparent;
+            name := TextInput {
+                x: 3px; width: parent.width - 6px; height: parent.height;
+                accessible-label: "标签名称"; single-line: true; vertical-alignment: center;
+                text: root.note-title; color: self.has-focus ? #262625 : root.header-ink;
+                font-size: 17px; font-weight: 650;
+                edited => { root.note-edit-title(self.text); }
+                changed has-focus => { if !self.has-focus { self.text = root.note-title; } }
+            }
+        }
+        if root.task-detail: ToolbarIcon {
+            x: 10px; y: 10px; glyph: Glyph.back; ink: root.header-ink;
+            label: "返回任务列表"; clicked => { root.cancel-task(); }
+            hint(text) => { root.header-hint = text; }
+        }
+        if root.task-detail: Text {
+            x: 49px; width: parent.width - 174px; height: parent.height;
+            text: root.creating-task ? "新增任务" : "编辑任务";
+            font-size: 16px; font-weight: 650; color: root.header-ink; vertical-alignment: center;
+        }
         if !root.settings && !root.read-only: ToolbarIcon {
-            x: parent.width - 155px; y: 14px;
+            x: parent.width - (root.task-detail ? 118px : 155px); y: root.task-editing ? 10px : 14px;
             glyph: Glyph.more; ink: root.header-ink; label: "标签颜色";
             clicked => { colors.show(); }
             hint(text) => { root.header-hint = text; }
         }
-        if !root.settings: ToolbarIcon {
-            x: parent.width - 118px; y: 14px;
+        if !root.settings && !root.task-detail: ToolbarIcon {
+            x: parent.width - 118px; y: root.task-editing ? 10px : 14px;
             glyph: Glyph.edit; ink: root.header-ink;
             label: root.note ? (root.editing ? "收起编辑工具" : "展开编辑工具")
                              : (root.editing ? "退出编辑" : "编辑");
@@ -767,14 +760,14 @@ export component Panel inherits Window {
             hint(text) => { root.header-hint = text; }
         }
         if !root.settings: ToolbarIcon {
-            x: parent.width - 81px; y: 14px;
+            x: parent.width - 81px; y: root.task-editing ? 10px : 14px;
             glyph: Glyph.pin; ink: root.header-ink;
             label: root.editing ? "编辑期间置顶" : root.pinned ? "取消详情置顶" : "置顶详情";
             active: root.pinned; enabled: !root.editing; clicked => { root.toggle-pin(); }
             hint(text) => { root.header-hint = text; }
         }
         ToolbarIcon {
-            x: parent.width - 45px; y: 14px;
+            x: parent.width - 45px; y: root.task-editing ? 10px : 14px;
             glyph: Glyph.close; ink: root.header-ink; label: "关闭";
             clicked => { root.dismiss(); }
             hint(text) => { root.header-hint = text; }
@@ -921,105 +914,22 @@ export component Panel inherits Window {
         title: "退出白狐标签";
         clicked => { root.quit(); }
     }
-    if !root.note && root.editing && !root.settings: ScrollView {
-        x: 12px; y: 74px; width: parent.width - 24px;
-        height: max(0px, parent.height - self.y - (root.note-error != "" ? 37px : 12px));
-        content-height: task-content.preferred-height;
-        content-width: self.visible-width;
-        task-content := VerticalLayout {
-            width: parent.width; alignment: start; spacing: 8px; padding-right: 5px;
-            if root.task-form-open: VerticalLayout {
-                spacing: 7px;
-                LineEdit {
-                    height: 31px; placeholder-text: "任务名称";
-                    text <=> root.task-form.title;
-                }
-                HorizontalLayout {
-                    spacing: 5px;
-                    LineEdit {
-                        height: 31px; placeholder-text: "可执行程序";
-                        text <=> root.task-form.program;
-                    }
-                    NoteTool { width: 52px; text: "浏览"; clicked => { root.browse-task(); } }
-                }
-                TextEdit {
-                    height: 86px; placeholder-text: "运行参数，每行一个";
-                    text <=> root.task-form.arguments;
-                }
-                LineEdit {
-                    height: 31px; placeholder-text: "工作目录（可选）";
-                    text <=> root.task-form.cwd;
-                }
-                CheckBox { text: "更新标签状态"; checked <=> root.task-form.update-status; }
-                if root.completion-mode == 2: CheckBox {
-                    text: "计入标签完成条件"; checked <=> root.task-form.counts;
-                }
-                HorizontalLayout {
-                    alignment: start; spacing: 5px;
-                    NoteTool { width: 98px; text: "启动即完成"; active: root.task-form.complete-on-start;
-                        clicked => { root.task-form.complete-on-start = true; } }
-                    NoteTool { width: 109px; text: "成功退出后完成"; active: !root.task-form.complete-on-start;
-                        clicked => { root.task-form.complete-on-start = false; } }
-                }
-                HorizontalLayout {
-                    alignment: start; spacing: 5px;
-                    NoteTool { width: 64px; text: "保存任务"; active: true;
-                        clicked => { root.save-task(root.task-form); } }
-                    NoteTool { width: 52px; text: "返回"; clicked => { root.cancel-task(); } }
-                }
-            }
-            if !root.task-form-open: VerticalLayout {
-                spacing: 8px;
-                LineEdit {
-                    height: 31px; text: root.note-title;
-                    placeholder-text: "标签名";
-                    edited(text) => { root.note-edit-title(text); }
-                }
-                HorizontalLayout {
-                    alignment: start; spacing: 4px;
-                    NoteTool { width: 73px; text: "独立完成"; active: root.completion-mode == 0;
-                        clicked => { root.change-completion(0, ""); } }
-                    NoteTool { width: 73px; text: "全部完成"; active: root.completion-mode == 1;
-                        enabled: root.tasks.length > 0; clicked => { root.change-completion(1, ""); } }
-                    NoteTool { width: 73px; text: "指定任务"; active: root.completion-mode == 2;
-                        enabled: root.tasks.length > 0; clicked => { root.change-completion(2, ""); } }
-                    NoteTool { width: 73px; text: "至少完成"; active: root.completion-mode == 3;
-                        enabled: root.tasks.length > 0; clicked => { root.change-completion(3, ""); } }
-                }
-                if root.completion-mode == 3: HorizontalLayout {
-                    alignment: start; spacing: 5px;
-                    count := LineEdit {
-                        width: 104px; height: 27px; text: root.completion-count;
-                        placeholder-text: "任务数量";
-                        accepted(text) => { root.change-completion(3, text); }
-                    }
-                    NoteTool { width: 46px; text: "保存"; clicked => { root.change-completion(3, count.text); } }
-                }
-                for task in root.tasks: ActionRow {
-                    title: task.title; accessory: "编辑"; clicked => { root.edit-task(task.id); }
-                }
-                NoteTool { width: 82px; text: "+ 新增任务"; clicked => { root.edit-task(""); } }
-                Text { text: "重置计划"; font-size: 13px; color: #4c463b; }
-                for cron[index] in root.cron-rows: HorizontalLayout {
-                    spacing: 4px; alignment: start;
-                    LineEdit {
-                        width: 138px; height: 27px; text: cron.expression;
-                        placeholder-text: "分 时 日 月 星期";
-                        edited(text) => { root.edit-cron(index, text); }
-                        accepted(text) => { root.save-crons(); }
-                    }
-                    Text {
-                        width: 151px; text: cron.next; color: #686359;
-                        font-size: 11px; vertical-alignment: center; overflow: elide;
-                    }
-                    NoteTool { width: 25px; text: "×"; label: "移除计划"; clicked => { root.remove-cron(index); } }
-                }
-                HorizontalLayout {
-                    alignment: start; spacing: 5px;
-                    NoteTool { width: 82px; text: "+ 新增计划"; clicked => { root.add-cron(); } }
-                    NoteTool { width: 68px; text: "保存计划"; clicked => { root.save-crons(); } }
-                }
-            }
+    if root.task-editing: Rectangle {
+        x: 1px; y: 54px; width: parent.width - 2px;
+        height: max(0px, parent.height - self.y - (root.note-error != "" && !root.plan-open ? 35px : 1px));
+        if root.task-form-open: TaskFields {
+            form <=> root.task-form;
+            selected-mode: root.completion-mode == 2;
+            browse(folder) => { root.browse-task(folder); }
+            save => { root.save-task(root.task-form); }
+            cancel => { root.cancel-task(); }
+        }
+        if !root.task-form-open: TaskOverview {
+            tasks: root.tasks; mode: root.completion-mode; count: root.completion-count;
+            schedule: root.schedule-summary;
+            change(mode, count) => { root.change-completion(mode, count); }
+            edit(id) => { root.edit-task(id); }
+            plan => { root.show-plan(true); }
         }
     }
     // MarkdownEditor host bindings adapted from Don-Moahskarton, MIT.
@@ -1224,9 +1134,17 @@ export component Panel inherits Window {
     if root.note && root.editing && root.note-hint != "": Hint {
         x: 12px; y: 45px; width: min(parent.width - 24px, 213px); height: 23px; text: root.note-hint;
     }
-    if (root.note || root.editing) && root.note-error != "": Text {
+    if (root.note || root.editing) && !root.plan-open && root.note-error != "": Text {
         x: 12px; y: parent.height - 32px; width: parent.width - 24px; height: 29px;
         text: root.note-error; color: #903428; overflow: elide; vertical-alignment: center;
+    }
+    if root.task-editing && root.plan-open: ScheduleSheet {
+        rows: root.cron-rows; error: root.note-error;
+        edit(i, text) => { root.edit-cron(i, text); }
+        remove(i) => { root.remove-cron(i); }
+        add => { root.add-cron(); }
+        save => { root.save-crons(); }
+        cancel => { root.show-plan(false); }
     }
     if root.settings && root.engine-info-hovered && root.desktop-hint != "": Hint {
         x: 16px; y: 74px;

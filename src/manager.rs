@@ -190,6 +190,7 @@ impl App {
         self.panel.set_note_error("".into());
         self.panel.set_note_link_entry(false);
         self.panel.set_task_form_open(false);
+        self.panel.set_plan_open(false);
         self.selected = Some(id.into());
         self.shown_result = None;
         self.panel.set_settings(false);
@@ -599,6 +600,7 @@ impl App {
             self.workspace.editing = editing;
             self.workspace.task_being_edited = None;
             self.panel.set_task_form_open(false);
+            self.panel.set_plan_open(false);
             self.panel.set_note_link_entry(false);
             self.panel.set_note_error("".into());
             self.sync_panel_owner();

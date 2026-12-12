@@ -1,0 +1,14 @@
+export struct AlarmButtonRow { id: string, label: string }
+export struct ControlRow { id: string, row: int, column: int, text: string, hover: string, button: bool }
+export struct ActionDetails { busy: bool, feedback: string, image: image, has-image: bool }
+export struct TaskRow {
+    id: string, title: string, program: string, counts: bool, state: string, tone: color, running: bool, has-result: bool,
+    plugin: bool, alarm: bool, alarm-id: string, buttons: [AlarmButtonRow], alarm-result: ActionDetails,
+    controls: [ControlRow], control-rows: int, control-columns: int, control-result: ActionDetails
+}
+export struct StatusOption { title: string, tone: color }
+export struct CronRow { expression: string, next: string }
+export struct TaskForm {
+    title: string, program: string, arguments: string, cwd: string,
+    update-status: bool, complete-on-start: bool, counts: bool
+}

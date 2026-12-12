@@ -25,8 +25,20 @@ impl App {
             .flat_map(|schedules| schedules.entries())
             .map(|schedule| schedule.expression().to_owned())
             .collect();
+        self.panel
+            .set_schedule_summary(schedule_summary(&self.workspace.cron_draft).into());
         self.sync_completion_controls();
         self.sync_cron_rows();
+    }
+
+    pub(crate) fn show_plan(&mut self, open: bool) {
+        if self.editable_task_label().is_none() || self.panel.get_task_form_open() {
+            return;
+        }
+        // Always start from the saved schedules. Closing discards only the draft.
+        self.load_task_settings();
+        self.panel.set_plan_open(open);
+        self.note_result(Ok(()));
     }
 
     fn sync_completion_controls(&self) {
@@ -40,7 +52,7 @@ impl App {
             Some(CompletionRule::AtLeast { count }) => (3, *count),
         };
         self.panel.set_completion_mode(mode);
-        self.panel.set_completion_count(count.to_string().into());
+        self.panel.set_completion_count(count as i32);
     }
 
     pub(crate) fn edit_task(&mut self, id: &str) {
@@ -71,6 +83,7 @@ impl App {
             return;
         };
         self.workspace.task_being_edited = Some(id.to_owned());
+        self.panel.set_creating_task(id.is_empty());
         self.panel.set_task_form(form);
         self.panel.set_task_form_open(true);
         self.note_result(Ok(()));
@@ -82,18 +95,27 @@ impl App {
         self.note_result(Ok(()));
     }
 
-    pub(crate) fn browse_task_program(&mut self) {
+    pub(crate) fn browse_task_path(&mut self, folder: bool) {
         if self.workspace.task_being_edited.is_none() {
             return;
         }
-        let result = notes::choose_program(self.panel_handle);
+        let result = if folder {
+            choose_directory(self.panel_handle)
+        } else {
+            notes::choose_program(self.panel_handle)
+        };
         if let Some(click_away) = &self.click_away {
             click_away.take_dismissal();
         }
         match result {
             Ok(Some(path)) => {
                 let mut form = self.panel.get_task_form();
-                form.program = path.to_string_lossy().into_owned().into();
+                let path = path.to_string_lossy().into_owned().into();
+                if folder {
+                    form.cwd = path;
+                } else {
+                    form.program = path;
+                }
                 self.panel.set_task_form(form);
             }
             Ok(None) => {}
@@ -176,7 +198,7 @@ impl App {
         self.note_result(result);
     }
 
-    pub(crate) fn change_completion(&mut self, mode: i32, count: &str) {
+    pub(crate) fn change_completion(&mut self, mode: i32, count: i32) {
         let Some(label) = self.editable_task_label() else {
             return;
         };
@@ -188,18 +210,7 @@ impl App {
             2 => {
                 json!({"mode":"selected", "tasks": label.tasks.iter().map(|task| &task.id).collect::<Vec<_>>()})
             }
-            3 => {
-                let count = if count.is_empty() {
-                    match &label.complete_when {
-                        Some(CompletionRule::AtLeast { count }) => *count,
-                        _ => 1,
-                    }
-                } else if let Ok(count) = count.trim().parse::<usize>() {
-                    count
-                } else {
-                    self.note_result(Err(io::Error::other("请输入要完成的任务数量")));
-                    return;
-                };
+            3 if count > 0 && count as usize <= label.tasks.len() => {
                 json!({"mode":"at_least", "count":count})
             }
             _ => return,
@@ -267,8 +278,8 @@ impl App {
                 _ => json!(entries),
             };
             self.edit_label_property(&id, "reset_cron", value)?;
-            self.workspace.cron_draft = entries;
-            self.sync_cron_rows();
+            self.load_task_settings();
+            self.panel.set_plan_open(false);
             Ok(())
         })();
         self.note_result(result);
@@ -293,5 +304,72 @@ fn cron_row(expression: &str) -> CronRow {
     CronRow {
         expression: expression.into(),
         next: next.into(),
+    }
+}
+
+fn schedule_summary(entries: &[String]) -> String {
+    let expression = match entries {
+        [] => return "未设置".into(),
+        [entry] => entry,
+        _ => return format!("{} 个计划", entries.len()),
+    };
+    let fields = expression.split_whitespace().collect::<Vec<_>>();
+    if let [minute, hour, "*", "*", day] = fields.as_slice()
+        && let (Ok(m), Ok(h)) = (minute.parse::<u8>(), hour.parse::<u8>())
+    {
+        let repeat = match *day {
+            "*" => "每天",
+            "MON-FRI" | "1-5" => "工作日",
+            "MON" | "1" => "周一",
+            "TUE" | "2" => "周二",
+            "WED" | "3" => "周三",
+            "THU" | "4" => "周四",
+            "FRI" | "5" => "周五",
+            "SAT" | "6" => "周六",
+            "SUN" | "0" | "7" => "周日",
+            _ => return expression.clone(),
+        };
+        return format!("{repeat} {h:02}:{m:02}");
+    }
+    expression.clone()
+}
+
+fn choose_directory(
+    owner: windows_sys::Win32::Foundation::HWND,
+) -> io::Result<Option<std::path::PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::{
+        Foundation::{ERROR_CANCELLED, HWND},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        },
+        UI::Shell::{
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+            SIGDN_FILESYSPATH,
+        },
+    };
+    // The dialog and its shell items must be released before leaving the COM apartment.
+    let pick = || -> windows::core::Result<_> {
+        unsafe {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetOptions(
+                dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR,
+            )?;
+            dialog.Show(Some(HWND(owner)))?;
+            let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = OsString::from_wide(name.as_wide());
+            CoTaskMemFree(Some(name.0.cast()));
+            Ok(path.into())
+        }
+    };
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() }.map_err(io::Error::other)?;
+    let result = pick();
+    unsafe { CoUninitialize() };
+    match result {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if err.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+        Err(err) => Err(io::Error::other(err)),
     }
 }

@@ -1,0 +1,400 @@
+import { ScrollView, TextEdit } from "std-widgets.slint";
+import { Tap, Glyph, Symbol } from "shared.slint";
+import { CronRow, TaskRow, TaskForm } from "task-model.slint";
+
+global Style {
+    out property <color> ink: #262625;
+    out property <color> muted: #686b70;
+    out property <color> line: #e6e6e5;
+    out property <color> paper: #f7f7f6;
+    out property <color> track: #f0f0ef;
+    out property <color> yellow: #ffd460;
+}
+
+component Caption inherits Text {
+    font-size: 12px;
+    color: Style.muted;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Action inherits Tap {
+    in property <bool> primary;
+    in property <string> glyph;
+    in property <bool> compact;
+    height: root.compact ? 26px : 34px;
+    border-radius: root.compact ? 7px : 9px;
+    background: !root.enabled ? #efefee : root.primary ? (root.hovered ? #ffca3f : Style.yellow)
+        : root.compact ? (root.hovered ? #ffe585 : #fff1bd) : (root.hovered ? #e4e4e3 : Style.track);
+    border-width: root.focused ? 1px : 0px; border-color: #917640;
+    if root.glyph != "": Symbol {
+        x: 9px; y: (parent.height - self.height) / 2;
+        glyph: root.glyph; size: 14px;
+    }
+    Text {
+        x: root.glyph == "" ? 0px : 17px; width: parent.width - self.x; height: parent.height;
+        text: root.label; color: root.enabled ? Style.ink : #818384;
+        font-size: root.compact ? 12px : 13px; font-weight: root.primary ? 600 : 500;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+component Segments inherits Rectangle {
+    in property <[string]> options;
+    in property <int> selected;
+    in property <bool> has-tasks: true;
+    in property <bool> show-check;
+    callback choose(int);
+    height: 34px; border-radius: 9px; background: Style.track;
+    HorizontalLayout {
+        padding: 3px; spacing: 2px;
+        for name[i] in root.options: Tap {
+            label: name; horizontal-stretch: 1;
+            enabled: i == 0 || root.has-tasks;
+            accessible-checkable: true;
+            accessible-checked: i == root.selected;
+            background: i == root.selected ? white : self.hovered && self.enabled ? #f9f9f8 : transparent;
+            border-radius: 7px;
+            border-width: i == root.selected || self.focused ? 1px : 0px;
+            border-color: self.focused ? #ac8c48 : #e1e1e0;
+            if root.show-check && i == root.selected: Symbol {
+                x: (parent.width - title.preferred-width) / 2 - 16px;
+                y: 7px; size: 14px; glyph: Glyph.tick; stroke-width: 2.3px;
+            }
+            title := Text {
+                x: root.show-check && i == root.selected ? 12px : 0px;
+                width: parent.width - self.x; height: parent.height;
+                text: name; font-size: 12px; font-weight: i == root.selected ? 600 : 400;
+                color: !parent.enabled ? #999b9e : i == root.selected ? Style.ink : Style.muted;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            clicked => { if i != root.selected { root.choose(i); } }
+        }
+    }
+}
+
+component ToggleRow inherits Tap {
+    in-out property <bool> checked;
+    accessible-checkable: true; accessible-checked: root.checked;
+    height: 27px;
+    clicked => { root.checked = !root.checked; }
+    Text {
+        text: root.label; color: Style.ink; font-size: 13px; vertical-alignment: center;
+    }
+    Rectangle {
+        x: parent.width - 35px; y: 3px; width: 35px; height: 20px;
+        background: root.checked ? Style.yellow : #878990; border-radius: 10px;
+        border-width: root.focused || root.hovered ? 1px : 0px; border-color: #897141;
+        Rectangle {
+            x: root.checked ? 18px : 3px; y: 3px; width: 14px; height: 14px;
+            background: root.checked ? #35260d : white; border-radius: 7px;
+            animate x { duration: 110ms; easing: ease-out; }
+        }
+    }
+}
+
+component Entry inherits Rectangle {
+    in-out property <string> value <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> browse;
+    callback pick();
+    callback edited(string);
+    callback accepted();
+    forward-focus: input;
+    height: 34px;
+    background: input.has-focus ? white : Style.paper;
+    border-radius: 8px; border-width: 1px;
+    border-color: input.has-focus ? #c4911c : #dbdcdd;
+    input := TextInput {
+        x: 10px; width: max(1px, parent.width - (root.browse ? 45px : 18px)); height: parent.height;
+        single-line: true; vertical-alignment: center;
+        font-size: 13px; color: Style.ink;
+        accessible-label: root.label;
+        selection-background-color: #ffe59a; selection-foreground-color: Style.ink;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
+    }
+    if input.text == "" && input.preedit-text == "": Caption {
+        x: input.x; width: input.width; height: parent.height;
+        text: root.placeholder; color: #85878b; font-size: 13px;
+    }
+    if root.browse: Tap {
+        x: parent.width - 31px; y: 3px; width: 28px; height: 28px; label: "浏览" + root.label;
+        border-radius: 6px; background: self.hovered || self.focused ? #ffe9a2 : transparent;
+        Symbol { x: 5px; y: 5px; size: 18px; glyph: Glyph.folder; ink: Style.muted; }
+        clicked => { root.pick(); }
+    }
+}
+
+component Field inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <string> placeholder;
+    in property <bool> browse;
+    in-out property <string> value <=> entry.value;
+    callback pick();
+    height: 55px;
+    Caption { height: 17px; text: root.label; }
+    Caption { height: 17px; text: root.hint; horizontal-alignment: right; }
+    entry := Entry {
+        y: 21px; label: root.label; placeholder: root.placeholder;
+        browse: root.browse; pick => { root.pick(); }
+    }
+}
+
+export component TaskFields inherits Rectangle {
+    in-out property <TaskForm> form;
+    in property <bool> selected-mode;
+    callback browse(bool);
+    callback save();
+    callback cancel();
+    background: white;
+    ScrollView {
+        height: max(0px, parent.height - actions.height);
+        content-width: self.visible-width;
+        content-height: fields.preferred-height;
+        fields := VerticalLayout {
+            width: parent.width; alignment: start;
+            padding-left: 17px; padding-right: 17px; padding-top: 12px; padding-bottom: 8px;
+            spacing: root.selected-mode ? 6px : 10px;
+            Field { label: "任务名称"; placeholder: "输入任务名称"; value <=> root.form.title; }
+            Field {
+                label: "执行程序"; placeholder: "程序路径"; value <=> root.form.program;
+                browse: true; pick => { root.browse(false); }
+            }
+            Rectangle {
+                height: 84px;
+                Caption { height: 17px; text: "运行参数"; }
+                Caption { height: 17px; text: "每行一个"; horizontal-alignment: right; }
+                TextEdit {
+                    y: 21px; height: 63px; width: parent.width;
+                    accessible-label: "运行参数，每行一个"; text <=> root.form.arguments;
+                }
+            }
+            Field {
+                label: "工作目录"; hint: "可选"; placeholder: "默认目录"; value <=> root.form.cwd;
+                browse: true; pick => { root.browse(true); }
+            }
+            Rectangle {
+                height: 55px;
+                Caption { height: 17px; text: "完成时机"; }
+                Segments {
+                    y: 21px; options: ["启动即完成", "成功退出后完成"]; show-check: true;
+                    selected: root.form.complete-on-start ? 0 : 1;
+                    choose(i) => { root.form.complete-on-start = i == 0; }
+                }
+            }
+            ToggleRow { label: "更新标签状态"; checked <=> root.form.update-status; }
+            if root.selected-mode: ToggleRow { label: "计入标签完成条件"; checked <=> root.form.counts; }
+        }
+    }
+    actions := Rectangle {
+        height: 59px; y: parent.height - self.height;
+        Rectangle { height: 1px; background: Style.line; }
+        Action {
+            x: parent.width - 190px; y: 11px; width: 68px; label: "取消";
+            clicked => { root.cancel(); }
+        }
+        Action {
+            x: parent.width - 113px; y: 11px; width: 96px; primary: true; label: "保存任务";
+            enabled: root.form.title != "" && root.form.program != "";
+            clicked => { root.save(); }
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    background: white; border-radius: 11px; border-width: 1px; border-color: Style.line;
+}
+
+component SectionTitle inherits Rectangle {
+    in property <string> glyph;
+    in property <string> title;
+    height: 40px;
+    Symbol { x: 12px; y: 12px; glyph: root.glyph; }
+    Text {
+        x: 35px; width: parent.width - 35px; height: parent.height;
+        text: root.title; color: Style.ink; font-size: 13px; font-weight: 600;
+        vertical-alignment: center; overflow: elide;
+    }
+}
+
+component SmallButton inherits Tap {
+    in property <string> glyph;
+    width: 24px; height: 24px; border-radius: 6px;
+    background: self.enabled && (self.focused || self.hovered) ? #ffe9a2 : Style.track;
+    Symbol { x: 5px; y: 5px; size: 14px; glyph: root.glyph; ink: root.enabled ? Style.ink : #a7a7a7; }
+}
+
+component TaskItem inherits Tap {
+    in property <string> program;
+    in property <bool> counts;
+    height: 44px;
+    background: root.hovered || root.focused ? #fff7df : transparent;
+    border-radius: 6px;
+    Rectangle { height: 1px; background: Style.line; }
+    Rectangle {
+        y: 10px; width: 25px; height: 25px; border-radius: 7px;
+        background: root.counts ? Style.yellow : Style.track;
+        Symbol {
+            x: 5px; y: 5px; size: 15px;
+            glyph: root.counts ? Glyph.tick : Glyph.terminal;
+            ink: root.counts ? Style.ink : Style.muted;
+        }
+    }
+    Text {
+        x: 34px; width: max(0px, program.x - self.x - 7px); height: parent.height;
+        text: root.label; color: Style.ink; font-size: 13px; overflow: elide; vertical-alignment: center;
+    }
+    program := Caption {
+        width: min(self.preferred-width, parent.width * 0.4);
+        x: parent.width - 24px - self.width; height: parent.height;
+        text: root.program; horizontal-alignment: right;
+    }
+    Symbol { x: parent.width - 15px; y: 15px; size: 15px; glyph: Glyph.right; ink: #878990; }
+}
+
+export component TaskOverview inherits Rectangle {
+    in property <[TaskRow]> tasks;
+    in property <int> mode;
+    in property <int> count;
+    in property <string> schedule;
+    callback change(int, int);
+    callback edit(string);
+    callback plan();
+    background: Style.paper;
+    ScrollView {
+        content-width: self.visible-width;
+        content-height: sections.preferred-height;
+        sections := VerticalLayout {
+            width: parent.width; alignment: start;
+            padding: 14px; spacing: 11px;
+            Card {
+                height: root.mode == 3 ? 118px : 86px;
+                SectionTitle { title: "完成条件"; glyph: Glyph.flag; }
+                Segments {
+                    x: 12px; y: 40px; width: parent.width - 24px;
+                    options: ["独立完成", "全部完成", "指定任务", "至少完成"];
+                    has-tasks: root.tasks.length > 0;
+                    selected: root.mode; choose(i) => { root.change(i, 1); }
+                }
+                if root.mode == 3: Rectangle {
+                    x: 12px; width: parent.width - 24px; y: 84px; height: 24px;
+                    Caption { text: "完成数量"; }
+                    HorizontalLayout {
+                        alignment: end; spacing: 6px;
+                        SmallButton {
+                            glyph: Glyph.minus; label: "减少数量"; enabled: root.count > 1;
+                            clicked => { root.change(3, root.count - 1); }
+                        }
+                        Caption {
+                            width: 30px; text: root.count; color: Style.ink; font-size: 13px; font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        SmallButton {
+                            glyph: Glyph.plus; label: "增加数量"; enabled: root.count < root.tasks.length;
+                            clicked => { root.change(3, root.count + 1); }
+                        }
+                        Caption { text: "/ " + root.tasks.length + " 项"; }
+                    }
+                }
+            }
+            Card {
+                height: 44px + root.tasks.length * 44px;
+                SectionTitle { title: "任务"; glyph: Glyph.tasks; }
+                Caption { x: 69px; height: 40px; text: root.tasks.length; }
+                Action {
+                    x: parent.width - 98px; y: 7px; width: 86px; compact: true;
+                    glyph: Glyph.plus; label: "新增任务"; clicked => { root.edit(""); }
+                }
+                for task[i] in root.tasks: TaskItem {
+                    x: 12px; width: parent.width - 24px; y: 40px + i * 44px;
+                    label: task.title; program: task.program; counts: root.mode == 2 && task.counts;
+                    clicked => { root.edit(task.id); }
+                }
+            }
+            Card {
+                height: 48px;
+                Tap {
+                    label: "重置计划"; border-radius: 11px;
+                    background: self.focused || self.hovered ? #fff7df : transparent;
+                    SectionTitle { y: 4px; glyph: Glyph.clock; title: "重置计划"; }
+                    Caption {
+                        x: 105px; width: parent.width - 142px; height: parent.height;
+                        text: root.schedule; horizontal-alignment: right;
+                    }
+                    Symbol { x: parent.width - 27px; y: 17px; size: 15px; glyph: Glyph.right; ink: #878990; }
+                    clicked => { root.plan(); }
+                }
+            }
+        }
+    }
+}
+
+export component ScheduleSheet inherits Rectangle {
+    in property <[CronRow]> rows;
+    in property <string> error;
+    callback cancel();
+    callback edit(int, string);
+    callback add();
+    callback remove(int);
+    callback save();
+    background: #19233130;
+    forward-focus: keys;
+    TouchArea { clicked => { root.cancel(); } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.cancel(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            private property <length> error-height: root.error == "" ? 0px : 31px;
+            y: parent.height - self.height;
+            height: min(parent.height, 105px + root.rows.length * 42px + self.error-height);
+            background: white; border-top-left-radius: 16px; border-top-right-radius: 16px;
+            TouchArea {}
+            SectionTitle { y: 4px; title: "重置计划"; glyph: Glyph.clock; }
+            SmallButton {
+                x: parent.width - 39px; y: 12px; label: "取消"; glyph: Glyph.close;
+                clicked => { root.cancel(); }
+            }
+            ScrollView {
+                x: 15px; width: parent.width - 30px; y: 48px;
+                height: max(0px, parent.height - 105px - parent.error-height);
+                content-width: self.visible-width;
+                content-height: root.rows.length * 42px;
+                changed content-height => { self.content-y = min(0px, self.visible-height - self.content-height); }
+                for cron[i] in root.rows: Rectangle {
+                    y: i * 42px; height: 42px;
+                    Entry {
+                        width: parent.width * 0.45; label: "重置表达式"; placeholder: "分 时 日 月 星期";
+                        value: cron.expression; edited(text) => { root.edit(i, text); }
+                        accepted => { root.save(); }
+                    }
+                    Caption {
+                        x: parent.width * 0.45 + 9px; width: parent.width - self.x - 26px;
+                        height: 34px; text: cron.next; font-size: 11px;
+                    }
+                    SmallButton {
+                        x: parent.width - 24px; y: 5px; glyph: Glyph.minus; label: "移除计划";
+                        clicked => { root.remove(i); }
+                    }
+                }
+            }
+            if root.error != "": Caption {
+                x: 15px; y: parent.height - 88px; width: parent.width - 30px; height: 31px;
+                text: root.error; color: #a1292d;
+            }
+            Action {
+                x: 15px; y: parent.height - 46px; width: 104px; label: "新增计划"; glyph: Glyph.plus;
+                clicked => { root.add(); }
+            }
+            Action {
+                x: parent.width - 111px; y: parent.height - 46px; width: 96px; label: "保存计划"; primary: true;
+                clicked => { root.save(); }
+            }
+        }
+    }
+}

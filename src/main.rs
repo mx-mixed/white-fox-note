@@ -431,16 +431,28 @@ impl App {
             .enumerate()
             .map(|(index, task)| {
                 let key = (label.id.clone(), task.id.clone());
+                let mut row = TaskRow {
+                    id: task.id.as_str().into(),
+                    title: task.title.as_str().into(),
+                    ..Default::default()
+                };
+                if self.workspace.editing {
+                    row.program = task
+                        .program
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or_default()
+                        .into();
+                    row.counts = label.requires(&task.id);
+                }
                 if let Some(run) = self.plugins.get(&key) {
                     let mut row = TaskRow {
-                        id: task.id.as_str().into(),
-                        title: task.title.as_str().into(),
                         state: run.state.name().into(),
                         tone: run.state.color(),
                         running: run.running(),
                         plugin: true,
                         has_result: run.error.is_some(),
-                        ..Default::default()
+                        ..row
                     };
                     let previous = current
                         .row_data(index)
@@ -504,23 +516,20 @@ impl App {
                     }
                     None => (false, false, "", slint::Color::from_rgb_u8(80, 70, 48)),
                 };
-                let mut title = task.title.clone();
                 if !self.workspace.editing
                     && task.fit_work_area
                     && let Ok(area) = desktop::work_area()
                 {
                     let width = area.right - area.left;
                     let height = area.bottom - area.top;
-                    title = format!("{width} × {height}");
+                    row.title = format!("{width} × {height}").into();
                 }
                 TaskRow {
-                    id: task.id.as_str().into(),
-                    title: title.into(),
                     state: status.into(),
                     tone,
                     running,
                     has_result,
-                    ..Default::default()
+                    ..row
                 }
             })
             .collect();
@@ -941,10 +950,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_edit_task(|id| with_app(|app| app.edit_task(id.as_str())));
     panel.on_cancel_task(|| with_app(App::cancel_task_edit));
     panel.on_save_task(|form| with_app(|app| app.save_task_edit(form)));
-    panel.on_browse_task(|| with_app(App::browse_task_program));
-    panel.on_change_completion(|mode, count| {
-        with_app(|app| app.change_completion(mode, count.as_str()))
-    });
+    panel.on_browse_task(|folder| with_app(|app| app.browse_task_path(folder)));
+    panel.on_change_completion(|mode, count| with_app(|app| app.change_completion(mode, count)));
+    panel.on_show_plan(|open| with_app(|app| app.show_plan(open)));
     panel.on_edit_cron(|index, text| with_app(|app| app.edit_cron(index, text.as_str())));
     panel.on_remove_cron(|index| with_app(|app| app.remove_cron(index)));
     panel.on_add_cron(|| with_app(App::add_cron));
@@ -1156,6 +1164,96 @@ mod tests {
     }
 
     #[test]
+    fn navigation_tabs_use_the_full_icon_and_label_area() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path(), serde_json::json!({"labels":[]}));
+        let current = Rc::new(Cell::new(-1));
+        let page = current.clone();
+        app.sidebar.on_change_page(move |index| page.set(index));
+        let page = current.clone();
+        app.sidebar.on_open_settings(move || page.set(4));
+        app.sidebar.show().unwrap();
+        let bar = app.sidebar.window();
+        bar.set_size(slint::PhysicalSize::new(216, 515));
+        for i in 0..5 {
+            for y in [472., 497.] {
+                click(bar, 23. + i as f32 * 42.4, y);
+                assert_eq!(current.replace(-1), i, "tab {i} at y={y}");
+            }
+        }
+        app.sidebar.set_page(1);
+        app.sidebar.set_nav_alarm(true);
+        app.sidebar.set_blink(true);
+        let snapshot = bar.take_snapshot().unwrap();
+        let footer = &snapshot.as_slice()[450 * 216..];
+        for (color, minimum) in [((255, 212, 96), 280), ((255, 219, 221), 500)] {
+            assert!(footer.iter().filter(|p| (p.r, p.g, p.b) == color).count() > minimum);
+        }
+    }
+
+    #[test]
+    fn task_overview_opens_the_form_and_keeps_actions_visible() {
+        use std::cell::{Cell, RefCell};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(
+            dir.path(),
+            serde_json::json!({"labels":[{
+                "id":"label","title":"每日工作","complete_when":{"mode":"at_least","count":3},
+                "tasks":[
+                  {"id":"report","title":"生成日报","program":"D:\\Apps\\python.exe","args":["report.py","--yesterday"],"cwd":"D:\\Scripts\\Daily","update_status":true},
+                  {"id":"sync","title":"同步工作目录","program":"pwsh.exe"},
+                  {"id":"open","title":"打开工作台","program":"msedge.exe"},
+                  {"id":"logs","title":"归档日志","program":"7z.exe"}
+                ]
+            }]}),
+        );
+        app.toggle_edit();
+        let panel = app.panel.clone_strong();
+        panel.show().unwrap();
+        let window = panel.window();
+        window.set_size(slint::PhysicalSize::new(368, 515));
+        let edited = Rc::new(RefCell::new(None));
+        let target = edited.clone();
+        panel.on_edit_task(move |id| *target.borrow_mut() = Some(id));
+        let action = Rc::new(Cell::new(""));
+        let target = action.clone();
+        panel.on_cancel_task(move || target.set("cancel"));
+        let target = action.clone();
+        panel.on_save_task(move |_| target.set("save"));
+        let target = action.clone();
+        panel.on_browse_task(move |folder| target.set(if folder { "folder" } else { "program" }));
+        let target = action.clone();
+        panel.on_show_plan(move |open| target.set(if open { "plan" } else { "discard" }));
+        assert_eq!(panel.get_tasks().row_data(0).unwrap().program, "python.exe");
+        assert_eq!(panel.get_schedule_summary(), "每天 00:00");
+        click(window, 302., 216.);
+        assert_eq!(edited.take().unwrap(), "");
+        click(window, 94., 258.);
+        assert_eq!(edited.take().unwrap(), "report");
+        click(window, 130., 451.);
+        assert_eq!(action.take(), "plan");
+        app.show_plan(true);
+        click(window, 66., 115.);
+        assert_eq!(action.take(), "discard");
+        app.show_plan(false);
+        app.edit_task("report");
+        click(window, 333., 169.);
+        assert_eq!(action.take(), "program");
+        click(window, 333., 328.);
+        assert_eq!(action.take(), "folder");
+        click(window, 27., 27.);
+        assert_eq!(action.take(), "cancel");
+        for height in [515, 320] {
+            window.set_size(slint::PhysicalSize::new(368, height));
+            click(window, 210., height as f32 - 32.);
+            assert_eq!(action.take(), "cancel");
+            click(window, 291., height as f32 - 32.);
+            assert_eq!(action.take(), "save");
+        }
+    }
+
+    #[test]
     fn settings_and_quit_are_clickable_on_the_same_horizontal_line() {
         use slint::{PhysicalSize, platform::WindowEvent};
         use std::cell::Cell;
@@ -1287,7 +1385,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!app.panel.get_task_form_open());
-        app.change_completion(3, "2");
+        app.change_completion(3, 2);
         app.add_cron();
         app.add_cron();
         app.edit_cron(0, "0 14 * * mon");
@@ -1301,6 +1399,19 @@ mod tests {
                 .contains("周一 14:00")
         );
         app.save_crons();
+        assert_eq!(app.panel.get_schedule_summary(), "2 个计划");
+        app.show_plan(true);
+        app.edit_cron(0, "invalid");
+        app.save_crons();
+        assert!(app.panel.get_plan_open());
+        assert!(!app.panel.get_note_error().is_empty());
+        app.show_plan(false);
+        assert!(!app.panel.get_plan_open());
+        assert_eq!(
+            app.panel.get_cron_rows().row_data(0).unwrap().expression,
+            "0 14 * * MON"
+        );
+        assert!(app.panel.get_note_error().is_empty());
         app.change_label_color(2);
         let saved = Config::load(&path).unwrap();
         let label = saved.label("label").unwrap();

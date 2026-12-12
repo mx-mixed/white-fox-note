@@ -131,7 +131,7 @@ pub enum CompletionRule {
 }
 
 impl Label {
-    fn requires(&self, id: &str) -> bool {
+    pub(crate) fn requires(&self, id: &str) -> bool {
         match &self.complete_when {
             Some(CompletionRule::All {} | CompletionRule::AtLeast { .. }) => true,
             Some(CompletionRule::Selected { tasks }) => tasks.iter().any(|task| task == id),

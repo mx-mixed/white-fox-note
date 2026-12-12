@@ -1,0 +1,73 @@
+export component Tap inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    out property <bool> hovered: hit.has-hover;
+    out property <bool> focused: keys.has-focus;
+    callback clicked();
+    callback pointer-action(PointerEvent);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        pointer-event(event) => { root.pointer-action(event); }
+        clicked => { keys.focus(); root.clicked(); }
+    }
+}
+
+export global Glyph {
+    out property <string> menu: "M 4 6 H 20 M 4 12 H 20 M 4 18 H 20";
+    out property <string> eye: "M 2 12 Q 12 0 22 12 Q 12 24 2 12 Z M 15 12 A 3 3 0 1 0 9 12 A 3 3 0 1 0 15 12 Z";
+    out property <string> eye-off: "M 3 3 L 21 21 M 7 7 Q 14 4 22 12 Q 20 15 17 17 M 3 12 Q 4 10 6 9 M 8 17 Q 11 19 14 18";
+    out property <string> pin: "M 9 3 H 17 M 10 4 L 9 10 L 5 14 H 19 L 15 10 L 16 4 M 12 14 V 22";
+    out property <string> lock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 V 11 M 12 15 V 18";
+    out property <string> unlock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 M 12 15 V 18";
+    out property <string> plus: "M 12 4 V 20 M 4 12 H 20";
+    out property <string> more: "M 4 11 A 1 1 0 1 1 4 13 A 1 1 0 1 1 4 11 M 12 11 A 1 1 0 1 1 12 13 A 1 1 0 1 1 12 11 M 20 11 A 1 1 0 1 1 20 13 A 1 1 0 1 1 20 11";
+    out property <string> home: "M 3 10 Q 3 9 4 8 L 11 3 Q 12 2 13 3 L 20 8 Q 21 9 21 10 V 19 Q 21 21 19 21 H 15 V 15 Q 15 14 14 14 H 10 Q 9 14 9 15 V 21 H 5 Q 3 21 3 19 Z";
+    out property <string> notes: "M 7 3 H 18 Q 20 3 20 5 V 19 Q 20 21 18 21 H 7 Q 5 21 5 19 V 5 Q 5 3 7 3 Z M 2 7 H 8 M 2 12 H 8 M 2 17 H 8 M 10 8 H 17 M 10 12 H 15";
+    out property <string> tasks: "M 3 6 L 5 8 L 8 4 M 3 13 L 5 15 L 8 11 M 3 20 L 5 22 L 8 18 M 11 6 H 21 M 11 13 H 21 M 11 20 H 21";
+    out property <string> trash: "M 2 6 H 22 M 8 6 V 4 Q 8 3 9 3 H 15 Q 16 3 16 4 V 6 M 5 6 L 6 19 Q 6 21 8 21 H 16 Q 18 21 18 19 L 19 6 M 10 10 V 17 M 14 10 V 17";
+    out property <string> settings: "M 10 2 H 14 L 15 5 L 17 6 L 20 5 L 22 9 L 20 11 V 13 L 22 15 L 20 19 L 17 18 L 15 19 L 14 22 H 10 L 9 19 L 7 18 L 4 19 L 2 15 L 4 13 V 11 L 2 9 L 4 5 L 7 6 L 9 5 Z M 15.5 12 A 3.5 3.5 0 1 0 8.5 12 A 3.5 3.5 0 1 0 15.5 12";
+    out property <string> edit: "M 5 16 L 4 21 L 9 20 L 21 8 L 16 3 Z M 13 6 L 18 11 M 5 16 L 9 20";
+    out property <string> close: "M 5 5 L 19 19 M 5 19 L 19 5";
+    out property <string> link: "M 8 13 L 13 8 M 6 16 L 4 18 Q 2 20 4 22 Q 6 24 8 22 L 13 17 Q 15 15 13 13 M 11 11 Q 9 9 11 7 L 16 2 Q 18 0 20 2 Q 22 4 20 6 L 18 8";
+    out property <string> file: "M 5 3 H 14 L 19 8 V 21 H 5 Z M 14 3 V 8 H 19 M 8 13 H 16 M 8 17 H 16";
+    out property <string> picture: "M 3 4 H 21 V 20 H 3 Z M 3 17 L 8 12 L 12 17 L 16 13 L 21 18 M 16 8 H 17";
+    out property <string> bullets: "M 3 6 H 5 M 3 12 H 5 M 3 18 H 5 M 8 6 H 21 M 8 12 H 21 M 8 18 H 21";
+    out property <string> numbered: "M 3 5 L 5 3 V 9 M 3 9 H 7 M 3 13 Q 7 11 7 14 L 3 18 H 7 M 11 6 H 21 M 11 16 H 21";
+    out property <string> check: "M 3 4 H 21 V 20 H 3 Z M 7 12 L 10 15 L 17 8";
+    out property <string> source: "M 8 7 L 3 12 L 8 17 M 16 7 L 21 12 L 16 17 M 14 5 L 10 19";
+    out property <string> split-horizontal: "M 3 4 H 21 V 20 H 3 Z M 3 12 H 21 M 7 8 H 17 M 7 16 H 14";
+
+    out property <string> back: "M 20 12 H 4 M 11 5 L 4 12 L 11 19";
+    out property <string> right: "M 9 5 L 16 12 L 9 19";
+    out property <string> tick: "M 5 12 L 10 17 L 20 6";
+    out property <string> minus: "M 5 12 H 19";
+    out property <string> folder: "M 3 17 V 5 Q 3 3 5 3 H 9 L 12 6 H 18 Q 20 6 20 8 V 10 M 3 19 L 6 10 H 22 L 19 19 Q 19 20 17 20 H 5 Q 3 20 3 19 Z";
+    out property <string> flag: "M 5 21 V 4 Q 9 1 13 4 Q 16 6 20 4 V 14 Q 16 16 12 14 Q 8 12 5 14";
+    out property <string> clock: "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 M 12 7 V 12 L 16 14";
+    out property <string> terminal: "M 4 6 L 10 12 L 4 18 M 12 18 H 20";
+}
+
+export component Symbol inherits Path {
+    in property <string> glyph;
+    in property <color> ink: #262625;
+    in property <length> size: 16px;
+    width: root.size; height: root.size;
+    viewbox-width: 24; viewbox-height: 24;
+    commands: root.glyph;
+    fill: transparent; stroke: root.ink; stroke-width: 1.8px;
+}
