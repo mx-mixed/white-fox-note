@@ -351,15 +351,15 @@ export component MarkdownEditor inherits Rectangle {
             }
             Text { text: root.find-count; width: 45px; font-size: 11px; color: root.theme.muted;
                 overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
-            ToolbarButton { th: root.theme; label: "↑"; tip: "上一个匹配项"; 
+            ToolbarButton { th: root.theme; label: "↑"; tip: "上一个匹配项";
                 clicked => { root.find-prev(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "↓"; tip: "下一个匹配项"; 
+            ToolbarButton { th: root.theme; label: "↓"; tip: "下一个匹配项";
                 clicked => { root.find-next(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
             ToolbarButton { th: root.theme; label: "Aa"; tip: "区分大小写"; active: root.find-case;
                 clicked => { root.find-case = !root.find-case; root.find-options-changed(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
             ToolbarButton { th: root.theme; label: "ab"; tip: "全字匹配"; active: root.find-word;
                 clicked => { root.find-word = !root.find-word; root.find-options-changed(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "×"; tip: "关闭查找 (Esc)"; 
+            ToolbarButton { th: root.theme; label: "×"; tip: "关闭查找 (Esc)";
                 clicked => { root.find-close(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
         }
         if root.replace-expanded: HorizontalLayout {
@@ -379,9 +379,9 @@ export component MarkdownEditor inherits Rectangle {
                     }
                 }
             }
-            ToolbarButton { th: root.theme; label: "替换"; tip: "替换当前匹配项"; 
+            ToolbarButton { th: root.theme; label: "替换"; tip: "替换当前匹配项";
                 clicked => { root.find-replace(repl-input.text); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "全部替换"; tip: "替换全部匹配项"; 
+            ToolbarButton { th: root.theme; label: "全部替换"; tip: "替换全部匹配项";
                 clicked => { root.find-replace-all(repl-input.text); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
         }
     }

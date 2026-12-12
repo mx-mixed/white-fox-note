@@ -157,4 +157,3 @@ pub fn parse_img_tag(tag: &str) -> Option<(String, Option<f32>, Option<f32>)> {
     }
     src.map(|s| (s, w, h))
 }
-

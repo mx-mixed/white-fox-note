@@ -1495,4 +1495,3 @@ pub fn move_visual_line_end(layouts: &[&BlockLayout], blocks: &[Block], sel: &mu
 pub fn parsed(src: &str) -> ParsedDoc {
     parse(src)
 }
-

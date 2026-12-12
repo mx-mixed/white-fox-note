@@ -1041,7 +1041,7 @@ pub fn insert_text(doc: &mut Doc, sel: &mut Selection, text: &str, ctx: &mut OpC
     };
     // Raw source splice: pasted Markdown renders as-is — a single newline is
     // a soft break (rendered as a continuation space), and only blank lines
-    // make paragraph breaks. (Enter the key keeps its structure-aware 
+    // make paragraph breaks. (Enter the key keeps its structure-aware
     // semantics; this is paste.)
     // clamp: the selection delete above may have shrunk the doc below
     // sel.head, and Doc::insert clamps internally — the caret must use the

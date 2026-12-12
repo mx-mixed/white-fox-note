@@ -142,6 +142,8 @@ pub struct Controller {
     pub eng: LayoutEngine,
     pub font: FontSpec,
     pub content_width: f32,
+    // Content coordinates of each painted block, in document order.
+    block_bounds: Vec<(f32, f32, f32)>,
     pal: Palette,
     /// guard against feedback loops when syncing the overlay TextInput
     syncing: bool,
@@ -297,6 +299,7 @@ impl Controller {
             eng,
             font: FontSpec::sans(14.0),
             content_width: width,
+            block_bounds: Vec::new(),
             syncing: false,
             last_overlay_text: String::new(),
             pending_save: std::cell::Cell::new(false),
@@ -743,6 +746,9 @@ impl Controller {
             }
         }
 
+        self.block_bounds.clear();
+        self.block_bounds
+            .extend(paints.iter().map(|p| (p.x, p.y, p.h)));
         // build the model (culled to the visible window on large documents;
         // `index` stays the PARSED block index so hit-testing and the drive
         // harness agree)
@@ -844,7 +850,9 @@ impl Controller {
         let link = self.ed.link_at_caret();
         let popup = match &link {
             Some((kind, construct, text, url))
-                if self.link_dismissed.as_ref() != Some(construct) =>
+                if self.link_dismissed.as_ref() != Some(construct)
+                    && !url.starts_with("note-image:")
+                    && !url.starts_with("note-file:") =>
             {
                 let layout_w = block_layout_w(width, block);
                 let rect =
@@ -1529,49 +1537,23 @@ impl Controller {
         ui.invoke_editor_focus();
     }
 
-    /// Find the block at content-absolute (cx, cy) and return (block index,
-    /// block-local x, block-local y), clamping to the document at the edges.
-    /// Test hooks for the drive harness.
-
-    fn block_at_point(&mut self, cx: f32, cy: f32) -> Option<(usize, f32, f32)> {
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
-        let font = self.font.clone();
-        let width = self.content_width;
-        let caret = self.ed.sel.head;
-        let wf = |b: &Block| block_layout_w(width, b);
-        let page_x = self.page_x();
-        self.eng
-            .with_all(&src, &parsed, &font, Some(caret), &wf, |layouts| {
-                let mut acc = PAD_TOP;
-                for (i, block) in parsed.blocks.iter().enumerate() {
-                    let (top, bottom) = block_spacing(block, &font);
-                    let by = acc + top;
-                    let h = layouts.get(i).map(|l| l.height).unwrap_or(0.0);
-                    let bx = page_x + block_x_for(block);
-                    if cy >= by && cy <= by + h {
-                        return Some((i, cx - bx, cy - by));
-                    }
-                    if cy < by {
-                        return Some((i, cx - bx, 0.0));
-                    }
-                    acc = by + h + bottom;
-                }
-                // below the last block: clamp into it at the click-x (VS Code /
-                // web-editor behavior for clicks in the empty area below content)
-                parsed.blocks.last().map(|block| {
-                    let i = parsed.blocks.len() - 1;
-                    let h = layouts.get(i).map(|l| l.height).unwrap_or(0.0);
-                    (i, cx - page_x - block_x_for(block), h.max(0.0))
-                })
-            })
+    // Reuse the actual table/paragraph heights. Pointer motion shouldn't
+    // rebuild every layout in a long note to find the one under the pointer.
+    fn block_at_point(&self, cx: f32, cy: f32) -> Option<(usize, f32, f32)> {
+        let index = self
+            .block_bounds
+            .partition_point(|&(_, y, h)| y + h < cy)
+            .min(self.block_bounds.len().checked_sub(1)?);
+        self.ed.ctx.parsed.blocks.get(index)?;
+        let (x, y, h) = self.block_bounds[index];
+        Some((index, cx - x, (cy - y).clamp(0., h.max(0.))))
     }
 
     /// Hit-test content-absolute (cx, cy) to a source offset (table-aware).
     fn hit_at(&mut self, cx: f32, cy: f32) -> Option<usize> {
         let (bi, x, y) = self.block_at_point(cx, cy)?;
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let block = parsed.blocks[bi].clone();
         let layout_w = block_layout_w(self.content_width, &block);
@@ -1627,8 +1609,8 @@ impl Controller {
         if !matches!(block.kind, BlockKind::Table { .. }) {
             return None;
         }
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let width = self.content_width;
         let caret = self.ed.sel.head;
@@ -1669,8 +1651,8 @@ impl Controller {
     /// gutter, return the source offset of the marker (to place the caret).
     fn task_checkbox_hit(&mut self, cx: f32, cy: f32) -> Option<usize> {
         let (bi, x, y) = self.block_at_point(cx, cy)?;
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let block = parsed.blocks[bi].clone();
         if !matches!(block.kind, BlockKind::ListItem { .. }) {
@@ -1715,8 +1697,8 @@ impl Controller {
     #[cfg(test)]
     pub fn checkbox_point(&mut self) -> Option<(f32, f32)> {
         let caret = self.ed.sel.head;
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let bi = parsed
             .blocks
@@ -1772,14 +1754,31 @@ impl Controller {
     /// while over an interactive element (link, footnote reference, task
     /// checkbox, image).
     pub fn hover_at(&mut self, cx: f32, cy: f32, ui: &AppWindow) {
-        let interactive = self.interactive_at(cx, cy);
+        let has_target = self.block_at_point(cx, cy).is_some_and(|(i, _, _)| {
+            let b = &self.ed.ctx.parsed.blocks[i];
+            matches!(b.kind, BlockKind::ListItem { .. } | BlockKind::Table { .. })
+                || b.markers.iter().any(|m| {
+                    matches!(
+                        m.kind,
+                        MarkerKind::Link
+                            | MarkerKind::Image
+                            | MarkerKind::Footnote
+                            | MarkerKind::Html
+                    )
+                })
+        });
+        let interactive = has_target && self.interactive_at(cx, cy);
         if interactive != self.hover_interactive {
             self.hover_interactive = interactive;
             ui.set_editor_hover_interactive(interactive);
         }
         // hover tooltip (web-editor style): URL for links/images, hint for
         // footnote refs and task checkboxes
-        let tip = self.hover_tip_at(cx, cy, ui.get_md_read_only());
+        let tip = if interactive {
+            self.hover_tip_at(cx, cy, ui.get_md_read_only())
+        } else {
+            String::new()
+        };
         let changed = tip != self.hover_tip;
         self.hover_tip = tip;
         if changed {
@@ -1835,8 +1834,8 @@ impl Controller {
     /// selects it, web-editor style; Delete then removes it).
     fn image_construct_at(&mut self, cx: f32, cy: f32) -> Option<std::ops::Range<usize>> {
         let (bi, x, y) = self.block_at_point(cx, cy)?;
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let block = parsed.blocks[bi].clone();
         let layout_w = block_layout_w(self.content_width, &block);
@@ -1884,8 +1883,8 @@ impl Controller {
         y: f32,
         handle_only: bool,
     ) -> Option<(std::ops::Range<usize>, f32, f32)> {
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let block = parsed.blocks[bi].clone();
         if !matches!(block.kind, i_slint_markdown::model::BlockKind::Table { .. }) {
@@ -1963,8 +1962,8 @@ impl Controller {
     /// constructs and `<img>` tags.
     fn image_handle_at(&mut self, cx: f32, cy: f32) -> Option<(std::ops::Range<usize>, f32, f32)> {
         let (bi, x, y) = self.block_at_point(cx, cy)?;
-        let src = self.ed.source();
-        let parsed = self.ed.ctx.parsed.clone();
+        let src = &self.ed.ctx.src;
+        let parsed = &self.ed.ctx.parsed;
         let font = self.font.clone();
         let block = parsed.blocks[bi].clone();
         let layout_w = block_layout_w(self.content_width, &block);
@@ -2032,8 +2031,8 @@ impl Controller {
         };
         // rendered image box?
         {
-            let src = self.ed.source();
-            let parsed = self.ed.ctx.parsed.clone();
+            let src = &self.ed.ctx.src;
+            let parsed = &self.ed.ctx.parsed;
             let font = self.font.clone();
             let block = parsed.blocks[bi].clone();
             let layout_w = block_layout_w(self.content_width, &block);

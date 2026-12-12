@@ -262,6 +262,15 @@ impl View {
         }
     }
 
+    pub fn close_popups(&self) {
+        let mut c = self.controller.borrow_mut();
+        c.ctx_dismiss(&self.ui);
+        c.find_open = false;
+        c.find_matches.clear();
+        self.ui.set_editor_find_visible(false);
+        self.ui.set_editor_hover_tip(Default::default());
+    }
+
     pub fn focus(&self) {
         self.ui.invoke_editor_focus();
     }

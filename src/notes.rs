@@ -198,6 +198,9 @@ impl Editor {
         }
         self.save()?;
         self.editing = editing;
+        if !editing && let Some(view) = &self.preview {
+            view.close_popups();
+        }
         self.preview_dirty |= self.format() == Format::Markdown && !editing;
         self.control.read_only(!editing);
         self.prepare_preview();
@@ -497,6 +500,11 @@ impl Editor {
         self.save()?;
         if self.is_editing_preview() {
             self.select_source_from_preview();
+        }
+        if mode == MarkdownMode::Edit
+            && let Some(view) = &self.preview
+        {
+            view.close_popups();
         }
         self.document.markdown_mode = mode;
         self.preview_dirty = true;
