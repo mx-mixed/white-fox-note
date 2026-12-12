@@ -3,13 +3,17 @@ use crate::labels::Hidden;
 use crate::{ClickAway, LabelAction, LabelMenu, with_app};
 use chrono::Local;
 use slint::{ComponentHandle, PhysicalPosition};
-use std::ptr::null_mut;
+use std::{
+    ptr::null_mut,
+    time::{Duration, Instant},
+};
 use windows_sys::Win32::Foundation::RECT;
 
 pub(super) struct OpenMenu {
     id: String,
     view: LabelMenu,
     offset: f32,
+    pending: Option<(Placement, Instant)>,
     _shadow: Option<desktop::LayeredWindow>,
 }
 
@@ -96,31 +100,15 @@ impl App {
         if view.show().is_err() {
             return;
         }
-        let Some(handle) = desktop::hwnd(view.window()) else {
-            let _ = view.hide();
-            return;
-        };
-        desktop::tool_window(handle, owner);
-        let radius = (view.get_radius() * scale).round() as i32;
-        if !desktop::clip_menu(handle, position.face, radius)
-            || !desktop::place(handle, bounds, true)
-        {
-            let _ = view.hide();
-            return;
-        }
-        let watcher = self
-            .click_away
-            .get_or_insert_with(|| ClickAway::watch(owner, null_mut()));
-        watcher.set_menu(handle);
-        desktop::foreground(handle);
-        view.invoke_focus_menu();
         self.sidebar.set_menu_label(id.into());
         self.workspace.label_menu = Some(OpenMenu {
             id: id.into(),
             view,
             offset: self.sidebar.get_list_offset(),
+            pending: Some((position, Instant::now())),
             _shadow: shadow,
         });
+        self.check_label_menu();
     }
 
     pub(crate) fn close_label_menu(&mut self) {
@@ -136,13 +124,45 @@ impl App {
     }
 
     pub(crate) fn check_label_menu(&mut self) {
-        if let Some(open) = &self.workspace.label_menu
-            && (self
+        let Some(open) = &mut self.workspace.label_menu else {
+            return;
+        };
+        if self.sidebar.get_list_offset() != open.offset || self.config.label(&open.id).is_none() {
+            self.close_label_menu();
+            return;
+        }
+        // winit can defer creating the HWND until the event that requested
+        // the menu returns. Retain the Slint window until it can be attached.
+        if let Some((position, since)) = &open.pending {
+            let (Some(owner), Some(handle)) = (
+                desktop::hwnd(self.sidebar.window()),
+                desktop::hwnd(open.view.window()),
+            ) else {
+                if since.elapsed() > Duration::from_secs(1) {
+                    self.close_label_menu();
+                }
+                return;
+            };
+            desktop::tool_window(handle, owner);
+            let radius =
+                (open.view.get_radius() * self.sidebar.window().scale_factor()).round() as i32;
+            if !desktop::clip_menu(handle, position.face, radius)
+                || !desktop::place(handle, position.window, true)
+            {
+                self.close_label_menu();
+                return;
+            }
+            let watcher = self
                 .click_away
-                .as_ref()
-                .is_none_or(ClickAway::menu_dismissed)
-                || self.sidebar.get_list_offset() != open.offset
-                || self.config.label(&open.id).is_none())
+                .get_or_insert_with(|| ClickAway::watch(owner, null_mut()));
+            watcher.set_menu(handle);
+            desktop::foreground(handle);
+            open.view.invoke_focus_menu();
+            open.pending = None;
+        } else if self
+            .click_away
+            .as_ref()
+            .is_none_or(ClickAway::menu_dismissed)
         {
             self.close_label_menu();
         }
