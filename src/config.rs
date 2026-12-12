@@ -290,6 +290,15 @@ pub struct Preferences {
 }
 
 impl Preferences {
+    pub fn forget_label(&mut self, id: &str) {
+        self.labels.order.retain(|key| key != id);
+        self.labels.trash.remove(id);
+        self.labels.hidden.remove(id);
+        self.statuses.remove(id);
+        self.task_completions.remove(id);
+        self.reset_periods.remove(id);
+    }
+
     pub fn apply_scheduled_resets<Tz: TimeZone>(
         &mut self,
         config: &Config,

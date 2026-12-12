@@ -123,6 +123,8 @@ component StatusButton inherits Tap {
 
 component LabelFace inherits Rectangle {
     in property <LabelRow> label-data;
+    in property <bool> trashed;
+    callback delete-requested();
     in property <bool> blink;
     in property <bool> highlighted;
     in property <bool> outlined;
@@ -141,11 +143,22 @@ component LabelFace inherits Rectangle {
         }
         Text {
             x: 11px;
-            width: parent.width - 22px; height: parent.height;
+            width: parent.width - (root.trashed ? 50px : 22px); height: parent.height;
             text: root.label-data.title;
             color: root.label-data.alarm ? #21211d : Palette.colors[root.label-data.palette].ink;
             font-size: 14px; font-weight: 650;
             overflow: elide; vertical-alignment: center;
+        }
+        if root.trashed: Tap {
+            x: parent.width - 35px; y: (parent.height - self.height) / 2;
+            width: 31px; height: 33px; border-radius: 6px;
+            label: "永久删除「" + root.label-data.title + "」";
+            background: self.hovered || self.focused ? #b73136 : transparent;
+            Symbol {
+                x: 7px; y: 8px; size: 17px; glyph: Glyph.trash;
+                ink: parent.hovered || parent.focused ? white : Palette.colors[root.label-data.palette].ink;
+            }
+            clicked => { root.delete-requested(); }
         }
     }
     Rectangle {
@@ -183,16 +196,18 @@ component NavTab inherits Tap {
     in property <bool> selected;
     in property <bool> alarm;
     in property <bool> blink;
-    private property <color> ink: root.alarm && root.blink ? #c52c34 : root.selected ? #35260d : #64686d;
+    private property <color> ink: root.alarm && root.blink ? #b3202b : root.selected || root.hovered ? #35260d : #64686d;
+    background: root.alarm && root.blink ? (root.hovered ? #ffc6ca : #ffdbdd)
+        : root.selected ? (root.hovered ? #ffc437 : #ffd460)
+        : root.hovered ? #fff0bd : transparent;
+    border-width: root.focused && !root.selected && !root.hovered ? 1px : 0px;
+    border-color: #9b8a6a;
     horizontal-stretch: 1;
     accessible-checkable: true;
     accessible-checked: root.selected;
     Rectangle {
         x: (parent.width - self.width) / 2; y: 9px;
-        width: 36px; height: 27px; border-radius: 14px;
-        background: root.alarm && root.blink ? #ffdbdd : root.selected ? #ffd460 : root.hovered ? #efefee : transparent;
-        border-width: root.focused && !root.selected ? 1px : 0px;
-        border-color: #9b8a6a;
+        width: 36px; height: 27px;
         Symbol {
             x: 8px; y: 3.5px; size: 20px;
             glyph: root.glyph; ink: root.ink; stroke-width: root.selected ? 2.25px : 1.75px;
@@ -282,6 +297,7 @@ export component Sidebar inherits Window {
     out property <length> label-spacing: 9px;
     private property <string> hint;
     callback open-label(string, length);
+    callback request-delete(string);
     callback label-press(string, length, length, length);
     callback label-pointer(string, int);
     callback scroll-labels(length);
@@ -394,6 +410,8 @@ export component Sidebar inherits Window {
                     if root.dragging-label != row.id: LabelFace {
                         width: parent.width; height: parent.height;
                         label-data: row; blink: root.blink;
+                        trashed: root.page == 3;
+                        delete-requested => { root.request-delete(row.id); }
                         highlighted: tap.hovered || root.selected == i;
                         outlined: tap.focused || root.selected == i;
                     }
@@ -412,7 +430,7 @@ export component Sidebar inherits Window {
         y: parent.height - Footer.height; height: Footer.height; background: white;
         Rectangle { y: 0px; height: 1px; background: #dbdcdd; }
         HorizontalLayout {
-            padding-left: 2px; padding-right: 2px;
+            padding-top: 1px;
             NavTab { glyph: Glyph.home; label: "主页"; selected: root.page == 0 && !root.settings-open;
                 alarm: root.nav-alarm; blink: root.blink; clicked => { root.change-page(0); } }
             NavTab { glyph: Glyph.notes; label: "记事本"; selected: root.page == 1 && !root.settings-open;

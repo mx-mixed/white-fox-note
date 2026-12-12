@@ -66,6 +66,32 @@ struct Document {
     markdown_mode: MarkdownMode,
 }
 
+pub(crate) fn note_directory(directory: &Path, id: &str) -> PathBuf {
+    directory.join("notes").join(asset_key(id.as_bytes()))
+}
+
+// Resolve both components before deleting a note. In particular, a redirected
+// notes folder or a junction at the note's hash must never lead outside it.
+pub(crate) fn checked_note_directory(directory: &Path, id: &str) -> io::Result<Option<PathBuf>> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    let path = note_directory(&directory.canonicalize()?, id);
+    for part in [path.parent().unwrap(), path.as_path()] {
+        let metadata = match fs::symlink_metadata(part) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        if !metadata.is_dir()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || part.canonicalize()? != part
+        {
+            return Err(io::Error::other("记事目录路径异常，已取消删除"));
+        }
+    }
+    Ok(Some(path))
+}
+
 pub struct Editor {
     pub id: String,
     parent: HWND,
@@ -85,10 +111,7 @@ pub struct Editor {
 
 impl Editor {
     pub fn open(id: String, directory: &Path, parent: HWND, expanded: bool) -> io::Result<Self> {
-        let path = directory
-            .join("notes")
-            .join(asset_key(id.as_bytes()))
-            .join("document.json");
+        let path = note_directory(directory, &id).join("document.json");
         let mut document: Document = match config::read_json(&path) {
             Ok(document) => document,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Document::default(),

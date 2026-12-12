@@ -584,13 +584,13 @@ impl App {
         }
     }
 
+    fn write_preferences(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self.prefs).map_err(io::Error::other)?;
+        config::write_atomic(&self.directory.join("preferences.json"), &bytes)
+    }
+
     fn save_preferences(&self) {
-        let result = serde_json::to_vec_pretty(&self.prefs)
-            .map_err(io::Error::other)
-            .and_then(|bytes| {
-                config::write_atomic(&self.directory.join("preferences.json"), &bytes)
-            });
-        if let Err(err) = result {
+        if let Err(err) = self.write_preferences() {
             self.panel.set_notice(format!("设置保存失败：{err}").into());
         }
     }
@@ -919,6 +919,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     ));
     panel.set_notice(notice.into());
     sidebar.on_open_label(|id, anchor| with_app(|app| app.open_label(&id, anchor)));
+    sidebar.on_request_delete(|id| with_app(|app| app.request_delete(id.as_str())));
     sidebar.on_label_press(|id, x, y, width| with_app(|app| app.label_press(&id, x, y, width)));
     sidebar.on_label_pointer(|id, event| with_app(|app| app.label_pointer(&id, event)));
     sidebar.on_change_page(|page| with_app(|app| app.select_page(page)));
@@ -1178,7 +1179,24 @@ mod tests {
         bar.set_size(slint::PhysicalSize::new(216, 515));
         for i in 0..5 {
             for y in [472., 497.] {
-                click(bar, 23. + i as f32 * 42.4, y);
+                let x = 21.6 + i as f32 * 43.2;
+                bar.dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                    position: slint::LogicalPosition::new(x, y),
+                });
+                let snapshot = bar.take_snapshot().unwrap();
+                let expected = if i == 0 {
+                    (255, 196, 55)
+                } else {
+                    (255, 240, 189)
+                };
+                // Verify both ends of the entire tab, well outside its icon and text.
+                for edge in [x as usize - 17, x as usize + 17] {
+                    for row in [454, 511] {
+                        let pixel = snapshot.as_slice()[row * 216 + edge];
+                        assert_eq!((pixel.r, pixel.g, pixel.b), expected, "tab {i}, y={y}");
+                    }
+                }
+                click(bar, x, y);
                 assert_eq!(current.replace(-1), i, "tab {i} at y={y}");
             }
         }
@@ -1190,6 +1208,139 @@ mod tests {
         for (color, minimum) in [((255, 212, 96), 280), ((255, 219, 221), 500)] {
             assert!(footer.iter().filter(|p| (p.r, p.g, p.b) == color).count() > minimum);
         }
+    }
+
+    #[test]
+    fn trash_button_requests_confirmation_without_opening_the_note() {
+        use std::cell::RefCell;
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(
+            dir.path(),
+            serde_json::json!({
+                "labels":[{"id":"label","title":"笔记","type":"note"}]
+            }),
+        );
+        let action = Rc::new(RefCell::new(String::new()));
+        let opened = action.clone();
+        app.sidebar
+            .on_open_label(move |id, _| *opened.borrow_mut() = format!("open {id}"));
+        let requested = action.clone();
+        app.sidebar
+            .on_request_delete(move |id| *requested.borrow_mut() = format!("confirm {id}"));
+        app.refresh();
+        app.sidebar.show().unwrap();
+        let bar = app.sidebar.window();
+        bar.set_size(slint::PhysicalSize::new(216, 515));
+        click(bar, 163., 92.);
+        assert_eq!(action.take(), "open label");
+        app.prefs.labels.trash.insert("label".into());
+        app.workspace.page = labels::Page::Trash;
+        app.refresh();
+        click(bar, 163., 92.);
+        assert_eq!(action.take(), "confirm label");
+        assert!(app.prefs.labels.trash.contains("label"));
+        click(bar, 53., 92.);
+        assert_eq!(action.take(), "open label");
+    }
+
+    #[test]
+    fn permanent_deletion_is_scoped_to_the_confirmed_trashed_note() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.json");
+        let settings = json!({"labels":[
+            {"id":"label","title":"待删除","type":"note"},
+            {"id":"other","title":"保留","type":"note"}
+        ]});
+        let mut app = test_app(dir.path(), settings.clone());
+        let note = notes::note_directory(dir.path(), "label");
+        let other = notes::note_directory(dir.path(), "other");
+        for folder in [&note, &other] {
+            fs::create_dir_all(folder.join("files")).unwrap();
+            fs::create_dir_all(folder.join("images")).unwrap();
+            fs::write(folder.join("document.json"), "{}").unwrap();
+            fs::write(folder.join("files/copy.txt"), "copy").unwrap();
+            fs::write(folder.join("images/photo"), "image").unwrap();
+        }
+        fs::write(&path, settings.to_string()).unwrap();
+        assert!(app.delete_trashed_label("label").is_err());
+        app.workspace.page = labels::Page::Trash;
+        assert!(app.delete_trashed_label("label").is_err());
+        app.prefs.labels.trash.insert("label".into());
+        app.prefs.labels.order = vec!["other".into(), "label".into()];
+        app.prefs
+            .labels
+            .hidden
+            .insert("label".into(), labels::Hidden::Always);
+        app.prefs.statuses.insert("label".into(), Status::Done);
+        app.prefs.statuses.insert("other".into(), Status::Working);
+        let mut changed = settings.clone();
+        changed["labels"][0]["title"] = json!("其他程序修改过的标签");
+        fs::write(&path, changed.to_string()).unwrap();
+        assert!(app.delete_trashed_label("label").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed.to_string());
+        assert!(note.join("document.json").exists());
+        assert!(app.prefs.labels.trash.contains("label"));
+        fs::write(&path, settings.to_string()).unwrap();
+        app.panel.show().unwrap();
+        app.panel_open = true;
+        app.delete_trashed_label("label").unwrap();
+        assert!(!app.panel_open && app.selected.is_none());
+        assert!(!note.exists());
+        assert!(other.join("files/copy.txt").exists() && other.join("images/photo").exists());
+        let config = Config::load(&path).unwrap();
+        assert!(config.label("label").is_none() && config.label("other").is_some());
+        let saved: Preferences = config::read_json(&dir.path().join("preferences.json")).unwrap();
+        assert!(saved.labels.trash.is_empty() && saved.labels.hidden.is_empty());
+        assert_eq!(saved.labels.order, ["other"]);
+        assert!(
+            !saved.statuses.contains_key("label") && saved.statuses["other"] == Status::Working
+        );
+    }
+
+    #[test]
+    fn deleting_task_label_keeps_external_files_and_discards_late_results() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("script.cmd");
+        fs::write(&script, "external file").unwrap();
+        let path = dir.path().join("labels.json");
+        let settings = json!({"labels":[{"id":"label","title":"任务","complete_when":{"mode":"all"},
+            "tasks":[{"id":"t","program":script,"title":"测试","update_status":true}]}]});
+        fs::write(&path, settings.to_string()).unwrap();
+        let mut app = test_app(dir.path(), settings);
+        app.workspace.page = labels::Page::Trash;
+        app.prefs.labels.trash.insert("label".into());
+        let label = app.config.label("label").unwrap();
+        let task = label.tasks[0].clone();
+        assert!(app.prefs.record_completion(label, &task, true));
+        app.prefs.apply_scheduled_resets(&app.config, &Local::now());
+        let key = ("label".to_owned(), "t".to_owned());
+        app.results.insert(
+            key.clone(),
+            (
+                task.clone(),
+                TaskState::Running {
+                    current_period: true,
+                },
+            ),
+        );
+        app.delete_trashed_label("label").unwrap();
+        assert!(app.results.is_empty());
+        app.finish_task(
+            key,
+            task,
+            tasks::ResultView {
+                ok: true,
+                text: "late".into(),
+            },
+        );
+        assert!(app.results.is_empty() && app.prefs.statuses.is_empty());
+        assert!(Config::load(&path).unwrap().labels.is_empty());
+        assert_eq!(fs::read_to_string(script).unwrap(), "external file");
+        let prefs: serde_json::Value =
+            config::read_json(&dir.path().join("preferences.json")).unwrap();
+        assert!(prefs.get("reset_periods").is_none() && prefs.get("task_completions").is_none());
     }
 
     #[test]

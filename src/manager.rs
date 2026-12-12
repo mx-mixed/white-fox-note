@@ -495,6 +495,8 @@ impl App {
         let hidden = self.prefs.labels.hidden(id, today);
         if self.prefs.labels.trash.contains(id) {
             menu.item(5, "还原");
+            menu.separator();
+            menu.item(6, "永久删除…");
         } else {
             menu.item(1, "编辑");
             menu.item(2, if hidden { "取消隐藏" } else { "隐藏" });
@@ -526,6 +528,7 @@ impl App {
             5 => {
                 self.prefs.labels.trash.remove(id);
             }
+            6 => return self.request_delete(id),
             _ => return,
         }
         if !self.visible_label_ids().iter().any(|key| key == id)
@@ -535,6 +538,112 @@ impl App {
         }
         self.save_preferences();
         self.refresh();
+    }
+
+    pub(super) fn request_delete(&mut self, id: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+        };
+        if self.workspace.page != Page::Trash || !self.prefs.labels.trash.contains(id) {
+            return;
+        }
+        let (Some(label), Some(owner)) =
+            (self.config.label(id), desktop::hwnd(self.sidebar.window()))
+        else {
+            return;
+        };
+        let detail = match label.kind {
+            LabelKind::Note => "正文、图片和附件副本将一并删除，无法还原。",
+            LabelKind::Task => "任务配置将被删除，无法还原。外部程序和脚本文件会保留。",
+        };
+        let mut message = format!(
+            "永久删除「{}」？\n\n{detail}",
+            label.title.replace('\0', "")
+        );
+        if self
+            .plugins
+            .iter()
+            .any(|((key, _), run)| key == id && run.running())
+        {
+            message.push_str("\n此标签正在运行的插件也会停止。");
+        }
+        let caption = desktop::wide("白狐标签 · 永久删除");
+        let choice = unsafe {
+            MessageBoxW(
+                owner,
+                desktop::wide(&message).as_ptr(),
+                caption.as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        };
+        if choice == IDYES
+            && let Err(err) = self.delete_trashed_label(id)
+        {
+            unsafe {
+                MessageBoxW(
+                    owner,
+                    desktop::wide(&err.to_string()).as_ptr(),
+                    caption.as_ptr(),
+                    MB_ICONERROR,
+                );
+            }
+        }
+        if let Some(watcher) = &self.click_away {
+            watcher.take_dismissal();
+        }
+    }
+
+    pub(super) fn delete_trashed_label(&mut self, id: &str) -> io::Result<()> {
+        let label = self
+            .config
+            .label(id)
+            .filter(|_| self.workspace.page == Page::Trash && self.prefs.labels.trash.contains(id))
+            .ok_or_else(|| io::Error::other("只能永久删除垃圾箱中的标签"))?;
+        let note = if label.kind == LabelKind::Note {
+            crate::notes::checked_note_directory(&self.directory, id)?
+        } else {
+            None
+        };
+        // Commit the config first so a failed write cannot erase a note's files.
+        Config::edit_labels(&self.directory.join("labels.json"), |labels| {
+            let changed = || io::Error::other("标签配置已变更，请重新读取配置后再删除");
+            let mut matches = labels
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item["id"].as_str() == Some(id));
+            let (index, item) = matches.next().ok_or_else(changed)?;
+            if matches.next().is_some()
+                || item["title"].as_str() != Some(label.title.as_str())
+                || item
+                    .get("type")
+                    .map_or(label.kind != LabelKind::Task, |kind| {
+                        kind != &json!(label.kind)
+                    })
+            {
+                return Err(changed());
+            }
+            labels.remove(index);
+            Ok(())
+        })?;
+        if self.selected.as_deref() == Some(id) {
+            self.close_panel();
+            self.selected = None;
+        }
+        self.config.labels.retain(|label| label.id != id);
+        self.plugins.retain(|(key, _), _| key != id);
+        self.results.retain(|(key, _), _| key != id);
+        self.prefs.forget_label(id);
+        self.refresh();
+        let preferences = self.write_preferences();
+        if let Some(path) = note {
+            std::fs::remove_dir_all(&path).map_err(|err| {
+                io::Error::other(format!(
+                    "标签已删除，但未能清理记事目录 {}：{err}",
+                    path.display()
+                ))
+            })?;
+        }
+        preferences.map_err(|err| io::Error::other(format!("标签已删除，但未能保存设置：{err}")))
     }
 
     pub(super) fn add_label(&mut self, kind: LabelKind) {
