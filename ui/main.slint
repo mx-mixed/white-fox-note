@@ -410,7 +410,7 @@ export component Sidebar inherits Window {
     }
     Rectangle {
         y: parent.height - Footer.height; height: Footer.height; background: white;
-        Rectangle { height: 1px; background: #dbdcdd; }
+        Rectangle { y: 0px; height: 1px; background: #dbdcdd; }
         HorizontalLayout {
             padding-left: 2px; padding-right: 2px;
             NavTab { glyph: Glyph.home; label: "主页"; selected: root.page == 0 && !root.settings-open;

@@ -79,6 +79,7 @@ component ToggleRow inherits Tap {
     height: 27px;
     clicked => { root.checked = !root.checked; }
     Text {
+        x: 0px; width: parent.width - 46px; height: parent.height;
         text: root.label; color: Style.ink; font-size: 13px; vertical-alignment: center;
     }
     Rectangle {
@@ -135,8 +136,8 @@ component Field inherits Rectangle {
     in-out property <string> value <=> entry.value;
     callback pick();
     height: 55px;
-    Caption { height: 17px; text: root.label; }
-    Caption { height: 17px; text: root.hint; horizontal-alignment: right; }
+    Caption { x: 0px; y: 0px; width: parent.width; height: 17px; text: root.label; }
+    Caption { x: 0px; y: 0px; width: parent.width; height: 17px; text: root.hint; horizontal-alignment: right; }
     entry := Entry {
         y: 21px; label: root.label; placeholder: root.placeholder;
         browse: root.browse; pick => { root.pick(); }
@@ -151,13 +152,16 @@ export component TaskFields inherits Rectangle {
     callback cancel();
     background: white;
     ScrollView {
+        y: 0px;
         height: max(0px, parent.height - actions.height);
         content-width: self.visible-width;
         content-height: fields.preferred-height;
         fields := VerticalLayout {
             width: parent.width; alignment: start;
-            padding-left: 17px; padding-right: 17px; padding-top: 12px; padding-bottom: 8px;
-            spacing: root.selected-mode ? 6px : 10px;
+            padding-left: 17px; padding-right: 17px;
+            padding-top: root.selected-mode ? 7px : 12px;
+            padding-bottom: root.selected-mode ? 5px : 8px;
+            spacing: root.selected-mode ? 5px : 10px;
             Field { label: "任务名称"; placeholder: "输入任务名称"; value <=> root.form.title; }
             Field {
                 label: "执行程序"; placeholder: "程序路径"; value <=> root.form.program;
@@ -165,8 +169,8 @@ export component TaskFields inherits Rectangle {
             }
             Rectangle {
                 height: 84px;
-                Caption { height: 17px; text: "运行参数"; }
-                Caption { height: 17px; text: "每行一个"; horizontal-alignment: right; }
+                Caption { x: 0px; y: 0px; width: parent.width; height: 17px; text: "运行参数"; }
+                Caption { x: 0px; y: 0px; width: parent.width; height: 17px; text: "每行一个"; horizontal-alignment: right; }
                 TextEdit {
                     y: 21px; height: 63px; width: parent.width;
                     accessible-label: "运行参数，每行一个"; text <=> root.form.arguments;
@@ -178,7 +182,7 @@ export component TaskFields inherits Rectangle {
             }
             Rectangle {
                 height: 55px;
-                Caption { height: 17px; text: "完成时机"; }
+                Caption { x: 0px; y: 0px; width: parent.width; height: 17px; text: "完成时机"; }
                 Segments {
                     y: 21px; options: ["启动即完成", "成功退出后完成"]; show-check: true;
                     selected: root.form.complete-on-start ? 0 : 1;
@@ -191,7 +195,7 @@ export component TaskFields inherits Rectangle {
     }
     actions := Rectangle {
         height: 59px; y: parent.height - self.height;
-        Rectangle { height: 1px; background: Style.line; }
+        Rectangle { y: 0px; height: 1px; background: Style.line; }
         Action {
             x: parent.width - 190px; y: 11px; width: 68px; label: "取消";
             clicked => { root.cancel(); }
@@ -233,9 +237,9 @@ component TaskItem inherits Tap {
     height: 44px;
     background: root.hovered || root.focused ? #fff7df : transparent;
     border-radius: 6px;
-    Rectangle { height: 1px; background: Style.line; }
+    Rectangle { y: 0px; height: 1px; background: Style.line; }
     Rectangle {
-        y: 10px; width: 25px; height: 25px; border-radius: 7px;
+        x: 0px; y: 10px; width: 25px; height: 25px; border-radius: 7px;
         background: root.counts ? Style.yellow : Style.track;
         Symbol {
             x: 5px; y: 5px; size: 15px;
@@ -272,7 +276,7 @@ export component TaskOverview inherits Rectangle {
             padding: 14px; spacing: 11px;
             Card {
                 height: root.mode == 3 ? 118px : 86px;
-                SectionTitle { title: "完成条件"; glyph: Glyph.flag; }
+                SectionTitle { y: 0px; title: "完成条件"; glyph: Glyph.flag; }
                 Segments {
                     x: 12px; y: 40px; width: parent.width - 24px;
                     options: ["独立完成", "全部完成", "指定任务", "至少完成"];
@@ -281,7 +285,7 @@ export component TaskOverview inherits Rectangle {
                 }
                 if root.mode == 3: Rectangle {
                     x: 12px; width: parent.width - 24px; y: 84px; height: 24px;
-                    Caption { text: "完成数量"; }
+                    Caption { x: 0px; text: "完成数量"; }
                     HorizontalLayout {
                         alignment: end; spacing: 6px;
                         SmallButton {
@@ -302,8 +306,8 @@ export component TaskOverview inherits Rectangle {
             }
             Card {
                 height: 44px + root.tasks.length * 44px;
-                SectionTitle { title: "任务"; glyph: Glyph.tasks; }
-                Caption { x: 69px; height: 40px; text: root.tasks.length; }
+                SectionTitle { y: 0px; title: "任务"; glyph: Glyph.tasks; }
+                Caption { x: 69px; y: 0px; height: 40px; text: root.tasks.length; }
                 Action {
                     x: parent.width - 98px; y: 7px; width: 86px; compact: true;
                     glyph: Glyph.plus; label: "新增任务"; clicked => { root.edit(""); }
@@ -369,12 +373,12 @@ export component ScheduleSheet inherits Rectangle {
                 for cron[i] in root.rows: Rectangle {
                     y: i * 42px; height: 42px;
                     Entry {
-                        width: parent.width * 0.45; label: "重置表达式"; placeholder: "分 时 日 月 星期";
+                        x: 0px; y: 0px; width: parent.width * 0.45; label: "重置表达式"; placeholder: "分 时 日 月 星期";
                         value: cron.expression; edited(text) => { root.edit(i, text); }
                         accepted => { root.save(); }
                     }
                     Caption {
-                        x: parent.width * 0.45 + 9px; width: parent.width - self.x - 26px;
+                        x: parent.width * 0.45 + 9px; y: 0px; width: parent.width - self.x - 26px;
                         height: 34px; text: cron.next; font-size: 11px;
                     }
                     SmallButton {
