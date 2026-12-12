@@ -302,6 +302,7 @@ impl App {
         self.workspace.reset_panel();
         self.selected = None;
         self.shown_result = None;
+        self.panel.invoke_dismiss_colors();
         self.panel.set_settings(true);
         self.refresh();
         self.open_panel(PanelAnchor::SidebarBottom);
@@ -325,6 +326,7 @@ impl App {
         self.close_note();
         self.workspace.reset_panel();
         self.click_away.take();
+        self.panel.invoke_dismiss_colors();
         let _ = self.panel.hide();
         self.panel_open = false;
         // Slint may recreate the native window when it is shown again.
@@ -914,7 +916,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     sidebar.on_toggle_hidden(|| with_app(App::toggle_hidden_labels));
     sidebar.on_toggle_lock(|| with_app(App::toggle_label_lock));
     sidebar.on_toggle_pin(|| with_app(App::toggle_sidebar_pin));
-    sidebar.on_add_label(|| with_app(App::add_label));
+    sidebar.on_add_label(|task| {
+        with_app(|app| {
+            app.add_label(if task {
+                config::LabelKind::Task
+            } else {
+                config::LabelKind::Note
+            })
+        })
+    });
     sidebar.on_open_settings(|| with_app(App::open_settings));
     sidebar.on_dismiss_panel(|| with_app(App::close_panel));
     sidebar.window().on_close_requested(|| {
@@ -925,15 +935,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_dismiss(|| with_app(App::close_panel));
     panel.on_toggle_edit(|| with_app(App::toggle_edit));
     panel.on_note_edit_title(|text| with_app(|app| app.note_edit_title(text.as_str())));
-    panel.on_change_label_kind(|task| {
-        with_app(|app| {
-            app.change_label_kind(if task {
-                config::LabelKind::Task
-            } else {
-                config::LabelKind::Note
-            })
-        })
-    });
     panel.on_note_action(|action| with_app(|app| app.note_action(action.as_str())));
     panel.on_note_link(|address| with_app(|app| app.note_insert_link(address.as_str())));
     panel.on_change_color(|color| with_app(|app| app.change_label_color(color)));
@@ -1275,38 +1276,36 @@ mod tests {
     }
 
     #[test]
-    fn changing_label_kind_keeps_the_note_and_restores_task_settings() {
+    fn create_buttons_open_distinct_editors_and_colors_are_available_outside_editing() {
+        use config::LabelKind;
         let directory = tempfile::tempdir().unwrap();
-        let settings = serde_json::json!({
-            "labels":[{"id":"label", "title":"测试", "description":"保留", "type":"task",
-                "tasks":[{"id":"first","title":"一","program":"cmd.exe","args":["/c", "echo test"]}],
-                "complete_when":{"mode":"selected","tasks":["first"]},
-                "reset_cron":["0 14 * * MON","24 16 * * TUE"]}]
-        });
-        let settings_path = directory.path().join("labels.json");
-        std::fs::write(&settings_path, settings.to_string()).unwrap();
-        let note_path = directory.path().join("notes/document-sentinel");
-        std::fs::create_dir_all(note_path.parent().unwrap()).unwrap();
-        std::fs::write(&note_path, "保留原正文").unwrap();
-        let mut app = test_app(directory.path(), settings.clone());
-        app.workspace.editing = true;
-        app.refresh();
-
-        app.change_label_kind(config::LabelKind::Note);
-        assert!(app.panel.get_note());
-        let saved: serde_json::Value = config::read_json(&settings_path).unwrap();
-        assert!(saved["labels"][0].get("tasks").is_none());
-        assert_eq!(
-            saved["labels"][0]["task_settings"]["tasks"],
-            settings["labels"][0]["tasks"]
-        );
-        assert_eq!(std::fs::read_to_string(&note_path).unwrap(), "保留原正文");
-
-        app.change_label_kind(config::LabelKind::Task);
-        assert!(!app.panel.get_note());
-        assert!(app.workspace.editing);
-        let saved: serde_json::Value = config::read_json(&settings_path).unwrap();
-        assert_eq!(saved, settings);
+        let settings = serde_json::json!({"labels":[{"id":"label","title":"已有"}]});
+        let path = directory.path().join("labels.json");
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let mut app = test_app(directory.path(), settings);
+        app.workspace.page = labels::Page::Notes;
+        app.add_label(LabelKind::Note);
+        let note = app.selected.clone().unwrap();
+        assert!(app.panel.get_note() && app.panel.get_editing());
+        assert_eq!(app.visible_label_ids(), vec![note.clone()]);
+        app.note_edit_title("清单");
+        app.toggle_edit();
+        app.change_label_color(3);
+        assert_eq!(app.panel.get_palette(), 3);
+        assert!(!app.panel.get_editing());
+        app.add_label(LabelKind::Task);
+        assert!(app.panel.get_editing() && !app.panel.get_note());
+        assert_ne!(app.selected.as_ref(), Some(&note));
+        app.change_label_color(4);
+        let task_id = app.selected.clone().unwrap();
+        app.prefs.labels.trash.insert(task_id);
+        app.change_label_color(1);
+        let saved: serde_json::Value = config::read_json(&path).unwrap();
+        assert_eq!(saved["labels"][1]["type"], "note");
+        assert_eq!(saved["labels"][1]["title"], "清单");
+        assert_eq!(saved["labels"][1]["color"], "purple");
+        assert_eq!(saved["labels"][2]["type"], "task");
+        assert_eq!(saved["labels"][2]["color"], "blue");
     }
 
     #[test]

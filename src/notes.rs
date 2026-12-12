@@ -7,7 +7,7 @@ mod view;
 use crate::{config, desktop};
 use base64::prelude::*;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, codecs::bmp::BmpDecoder};
-use native::{ClipboardImage, Control, Style};
+use native::{ClipboardImage, Control};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -31,7 +31,7 @@ pub(crate) fn choose_program(owner: HWND) -> io::Result<Option<PathBuf>> {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Format {
+enum Format {
     #[default]
     Rich,
     Markdown,
@@ -81,11 +81,30 @@ impl Editor {
             .join("notes")
             .join(asset_key(id.as_bytes()))
             .join("document.json");
-        let document = match config::read_json(&path) {
+        let mut document: Document = match config::read_json(&path) {
             Ok(document) => document,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Document::default(),
             Err(error) => return Err(error),
         };
+        // Only import the active legacy body. Do not rewrite anything on disk
+        // until the user changes the note. The original RTF/HTML remains intact.
+        if document.format == Format::Rich {
+            if document.rich_rtf.is_some() || !document.rich.is_empty() {
+                let rtf = document
+                    .rich_rtf
+                    .clone()
+                    .unwrap_or_else(|| rtf::legacy(&document.rich));
+                let rich = native::import_markdown(parent, &rtf)?;
+                if !rich.is_empty() && rich != document.markdown {
+                    if document.markdown.is_empty() {
+                        document.markdown = rich;
+                    } else {
+                        document.markdown = format!("{rich}\n\n---\n\n{}", document.markdown);
+                    }
+                }
+            }
+            document.format = Format::Markdown;
+        }
         let mut editor = Self {
             id,
             parent,
@@ -100,16 +119,15 @@ impl Editor {
             modified_at: None,
             needs_save: false,
         };
-        editor.render()?;
+        editor.control.load_rtf(&rtf::document(""))?;
+        editor.control.set_text(&editor.document.markdown);
+        editor.control.read_only(!editing);
+        editor.control.clear_history();
         editor.update();
         if editing {
             editor.focus();
         }
         Ok(editor)
-    }
-
-    pub fn format(&self) -> Format {
-        self.document.format
     }
 
     pub fn markdown_mode(&self) -> i32 {
@@ -126,7 +144,6 @@ impl Editor {
 
     fn is_editing_preview(&self) -> bool {
         self.editing
-            && self.format() == Format::Markdown
             && match self.mode() {
                 MarkdownMode::Edit => false,
                 MarkdownMode::View => true,
@@ -146,7 +163,13 @@ impl Editor {
             return;
         };
         let inset = desktop::scale(self.parent, 12);
-        let top = desktop::scale(self.parent, if self.editing { 230 } else { 76 });
+        let body_top = self
+            .panel
+            .as_ref()
+            .and_then(slint::Weak::upgrade)
+            .map(|ui| ui.get_note_body_top() as i32)
+            .unwrap_or(if self.editing { 144 } else { 76 });
+        let top = desktop::scale(self.parent, body_top);
         let bottom = desktop::scale(self.parent, 35);
         let left = origin.x + inset;
         let top = origin.y + top;
@@ -157,9 +180,9 @@ impl Editor {
             return;
         }
         let layout = [left, top, right, bottom];
-        let source = match (self.format(), self.mode()) {
-            (Format::Markdown, MarkdownMode::View) => None,
-            (Format::Markdown, MarkdownMode::Split) => {
+        let source = match self.mode() {
+            MarkdownMode::View => None,
+            MarkdownMode::Split => {
                 let middle = top + (bottom - top) / 2;
                 let gap = desktop::scale(self.parent, 4);
                 Some([left, top, right, (middle - gap).max(top + 1)])
@@ -201,7 +224,7 @@ impl Editor {
         if !editing && let Some(view) = &self.preview {
             view.close_popups();
         }
-        self.preview_dirty |= self.format() == Format::Markdown && !editing;
+        self.preview_dirty = true;
         self.control.read_only(!editing);
         self.prepare_preview();
         self.update();
@@ -216,16 +239,6 @@ impl Editor {
             return Ok(());
         }
         match action {
-            "rich" => {
-                self.switch(Format::Rich)?;
-                self.focus();
-                return Ok(());
-            }
-            "markdown" => {
-                self.switch(Format::Markdown)?;
-                self.focus();
-                return Ok(());
-            }
             "md-edit" => return self.set_mode(MarkdownMode::Edit),
             "md-view" => return self.set_mode(MarkdownMode::View),
             "md-split" => return self.set_mode(MarkdownMode::Split),
@@ -258,23 +271,6 @@ impl Editor {
             "file" => {
                 if let Some(path) = native::choose_file(self.parent, false)? {
                     self.insert_attachment(&path)?;
-                }
-            }
-            "smaller" => self.resize_image(-10)?,
-            "larger" => self.resize_image(10)?,
-            style if self.document.format == Format::Rich => {
-                let style = match style {
-                    "bold" => Style::Bold,
-                    "italic" => Style::Italic,
-                    "strike" => Style::Strike,
-                    "bullet" => Style::Bullet,
-                    _ => return Ok(()),
-                };
-                self.control.toggle(style);
-                if self.control.selection().cpMin != self.control.selection().cpMax
-                    || style == Style::Bullet
-                {
-                    self.note_changed();
                 }
             }
             _ => {
@@ -319,13 +315,8 @@ impl Editor {
     }
 
     fn insert_link(&mut self, label: &str, target: &str) -> io::Result<()> {
-        match self.format() {
-            Format::Rich => self.control.insert_rtf(&rtf::hyperlink(label, target))?,
-            Format::Markdown => {
-                let label = markdown_tools::link_label(label);
-                self.control.replace_text(&format!("[{label}](<{target}>)"));
-            }
-        }
+        let label = markdown_tools::link_label(label);
+        self.control.replace_text(&format!("[{label}](<{target}>)"));
         self.note_changed();
         Ok(())
     }
@@ -391,10 +382,7 @@ impl Editor {
         if self.composing() {
             return Ok(());
         }
-        let link = self
-            .control
-            .take_link()
-            .or_else(|| self.preview.as_ref().and_then(view::View::take_link));
+        let link = self.preview.as_ref().and_then(view::View::take_link);
         if let Some(target) = link {
             self.open_link(&target)?;
         }
@@ -415,7 +403,7 @@ impl Editor {
         }
         if self
             .modified_at
-            .is_some_and(|time| time.elapsed() >= AUTOSAVE_DELAY)
+            .is_some_and(|time| !self.editing || time.elapsed() >= AUTOSAVE_DELAY)
         {
             self.save()?;
         }
@@ -428,12 +416,7 @@ impl Editor {
         }
         self.observe()?;
         if self.modified_at.is_some() {
-            match self.document.format {
-                Format::Rich => {
-                    self.document.rich_rtf = Some(rtf::compact(&self.control.rtf(false)?)?)
-                }
-                Format::Markdown => self.document.markdown = self.control.text(),
-            }
+            self.document.markdown = self.control.text();
             self.needs_save = true;
         }
         if !self.needs_save {
@@ -455,14 +438,10 @@ impl Editor {
     }
 
     fn observe(&mut self) -> io::Result<()> {
-        if !self.editing {
-            return Ok(());
-        }
-        if self.control.take_modified() {
+        if self.editing && self.control.take_modified() {
             self.note_changed();
         }
-        if self.format() == Format::Markdown
-            && self.mode() != MarkdownMode::Edit
+        if self.mode() != MarkdownMode::Edit
             && let Some(preview) = &self.preview
             && let Some((base, edited)) = preview.change()
         {
@@ -474,7 +453,15 @@ impl Editor {
                     cpMin: markdown_tools::count(&old[..range.start]),
                     cpMax: markdown_tools::count(&old[..range.end]),
                 });
+                // In reading mode only a checklist click can dirty the model.
+                // The hidden source is still read-only for ordinary user input.
+                if !self.editing {
+                    self.control.read_only(false);
+                }
                 self.control.replace_text(text);
+                if !self.editing {
+                    self.control.read_only(true);
+                }
                 self.control.scroll_to(scroll);
                 self.control.take_modified();
                 self.modified_at = Some(Instant::now());
@@ -487,13 +474,11 @@ impl Editor {
     fn note_changed(&mut self) {
         let now = Instant::now();
         self.modified_at = Some(now);
-        if self.format() == Format::Markdown {
-            self.preview_dirty = true;
-        }
+        self.preview_dirty = true;
     }
 
     fn set_mode(&mut self, mode: MarkdownMode) -> io::Result<()> {
-        if self.format() != Format::Markdown || self.mode() == mode {
+        if self.mode() == mode {
             self.focus();
             return Ok(());
         }
@@ -515,44 +500,6 @@ impl Editor {
         self.save()
     }
 
-    fn switch(&mut self, format: Format) -> io::Result<()> {
-        if self.document.format != format {
-            self.save()?;
-            let previous = self.document.format;
-            self.document.format = format;
-            self.preview_dirty = true;
-            if let Err(error) = self.render() {
-                self.document.format = previous;
-                self.preview_dirty = true;
-                let _ = self.render();
-                return Err(error);
-            }
-            self.prepare_preview();
-            self.needs_save = true;
-            self.save()?;
-            self.update();
-        }
-        Ok(())
-    }
-
-    fn render(&self) -> io::Result<()> {
-        if self.document.format == Format::Markdown {
-            self.control.read_only(false);
-            self.control.load_rtf(&rtf::document(""))?;
-            self.control.set_text(&self.document.markdown);
-        } else {
-            let content = self
-                .document
-                .rich_rtf
-                .clone()
-                .unwrap_or_else(|| rtf::legacy(&self.document.rich));
-            self.render_rtf(&self.control, &content)?;
-        }
-        self.control.read_only(!self.editing);
-        self.control.clear_history();
-        Ok(())
-    }
-
     fn prepare_preview(&mut self) {
         if !self.preview_dirty {
             return;
@@ -560,11 +507,8 @@ impl Editor {
         let Some(panel) = self.panel.as_ref().and_then(slint::Weak::upgrade) else {
             return;
         };
-        panel.set_note_markdown(self.format() == Format::Markdown);
         panel.set_markdown_mode(self.markdown_mode());
-        if self.format() != Format::Markdown {
-            self.preview = None;
-        } else if self.mode() != MarkdownMode::Edit {
+        if self.mode() != MarkdownMode::Edit {
             let source = self.control.text();
             let preview = self
                 .preview
@@ -580,130 +524,12 @@ impl Editor {
         }
     }
 
-    fn render_rtf(&self, control: &Control, content: &str) -> io::Result<()> {
-        // Rich Edit drops image descriptions when reading RTF. Insert each asset
-        // through the native image message to preserve its reference.
-        let mut prefix = String::from("WhiteFoxPicture");
-        while content.contains(&prefix) {
-            prefix.push('x');
-        }
-        let mut pictures = Vec::new();
-        let text = rtf::inflate(content, |picture| {
-            let marker = format!("{prefix}{}End", pictures.len());
-            // Preserve the RTF group boundary. Otherwise a preceding control
-            // word such as \pard consumes the marker as part of its name.
-            let group = format!("{{{marker}}}");
-            pictures.push((marker, picture.id.to_owned(), picture.width));
-            Ok(group)
-        })?;
-        control.read_only(false);
-        control.load_rtf(&text)?;
-        let mut start = 0;
-        for (marker, id, width) in pictures {
-            let range = control
-                .find(start, &marker)
-                .ok_or_else(|| io::Error::other("无法恢复记事图片位置"))?;
-            control.select(&range);
-            let picture = rtf::Picture { id: &id, width };
-            match read_image(&self.path, &picture) {
-                Ok(image) => Self::show_image(control, &picture, image)?,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                    ) =>
-                {
-                    // Keep the attachment reference even if its file is unavailable.
-                    let placeholder = png_bytes(DynamicImage::new_rgba8(1, 1))?;
-                    control.insert_image(&placeholder, 18, 18, &picture.description())?;
-                }
-                Err(error) => return Err(error),
-            }
-            start = range.cpMin + 1;
-        }
-        control.select(&CHARRANGE::default());
-        Ok(())
-    }
-
-    fn show_image(
-        control: &Control,
-        picture: &rtf::Picture<'_>,
-        image: DynamicImage,
-    ) -> io::Result<()> {
-        let width = (310 * u32::from(picture.width) / 100).max(1);
-        let height = (320 * u32::from(picture.width) / 100).max(1);
-        let thumbnail = image.thumbnail(width, height);
-        let (width, height) = (thumbnail.width(), thumbnail.height());
-        control.insert_image(
-            &png_bytes(thumbnail)?,
-            width,
-            height,
-            &picture.description(),
-        )
-    }
-
     fn insert_image(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let (id, image) = store_image(&self.path, bytes)?;
-        match self.document.format {
-            Format::Rich => Self::show_image(
-                &self.control,
-                &rtf::Picture {
-                    id: &id,
-                    width: 100,
-                },
-                image,
-            )?,
-            Format::Markdown => self
-                .control
-                .replace_text(&format!("![图片](note-image:{id})")),
-        }
+        let id = store_image(&self.path, bytes)?;
+        self.control
+            .replace_text(&format!("![图片](note-image:{id})"));
         self.note_changed();
         Ok(())
-    }
-
-    fn resize_image(&mut self, delta: i16) -> io::Result<()> {
-        if self.document.format != Format::Rich {
-            return Ok(());
-        }
-        let original = self.control.selection();
-        let ranges = if original.cpMax == original.cpMin {
-            [
-                CHARRANGE {
-                    cpMin: original.cpMin,
-                    cpMax: original.cpMax.saturating_add(1),
-                },
-                CHARRANGE {
-                    cpMin: (original.cpMin - 1).max(0),
-                    cpMax: original.cpMax,
-                },
-            ]
-        } else {
-            [original, original]
-        };
-        for range in ranges {
-            if range.cpMax - range.cpMin != 1 {
-                continue;
-            }
-            self.control.select(&range);
-            let result = self.control.rtf(true);
-            self.control.select(&original);
-            let selected = result?;
-            if let Some(picture) = rtf::selected_picture(&selected) {
-                let width = (i16::from(picture.width) + delta).clamp(15, 100) as u8;
-                if width == picture.width {
-                    return Ok(());
-                }
-                let picture = rtf::Picture { width, ..picture };
-                let image = read_image(&self.path, &picture)?;
-                self.control.select(&range);
-                let result = Self::show_image(&self.control, &picture, image);
-                self.control.select(&range);
-                result?;
-                self.note_changed();
-                return Ok(());
-            }
-        }
-        Err(io::Error::other("请先选中要缩放的图片"))
     }
 }
 
@@ -741,11 +567,11 @@ fn read_image(document: &Path, picture: &rtf::Picture<'_>) -> io::Result<Dynamic
     Ok(decode_image(&bytes)?.0)
 }
 
-fn store_image(document: &Path, bytes: &[u8]) -> io::Result<(String, DynamicImage)> {
+fn store_image(document: &Path, bytes: &[u8]) -> io::Result<String> {
     if bytes.len() > ASSET_LIMIT / 4 * 3 - 64 {
         return Err(io::Error::other("图片超出记事容量上限"));
     }
-    let (image, format) = decode_image(bytes)?;
+    let (_, format) = decode_image(bytes)?;
     let kind = match format {
         ImageFormat::Png => "png",
         ImageFormat::Jpeg => "jpeg",
@@ -767,7 +593,7 @@ fn store_image(document: &Path, bytes: &[u8]) -> io::Result<(String, DynamicImag
         }
         config::write_atomic(&path, source.as_bytes())?;
     }
-    Ok((id, image))
+    Ok(id)
 }
 
 fn layout_control(control: &Control, current: &mut Option<[i32; 4]>, desired: Option<[i32; 4]>) {
@@ -881,9 +707,10 @@ mod tests {
     fn autosave_waits_for_ime_composition_to_end() {
         let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
-        for (id, format) in [("rich", Format::Rich), ("markdown", Format::Markdown)] {
-            let mut editor = Editor::open(id.into(), directory.path(), host.0, true).unwrap();
-            editor.switch(format).unwrap();
+        {
+            let mut editor =
+                Editor::open("markdown".into(), directory.path(), host.0, true).unwrap();
+            assert_eq!(editor.document.format, Format::Markdown);
             editor.control.replace_text("已确认的正文");
             editor.observe().unwrap();
             let due = Instant::now() - AUTOSAVE_DELAY;
@@ -923,7 +750,7 @@ mod tests {
             );
             ShowWindow(host.0, SW_SHOWNOACTIVATE);
         }
-        let mut editor = Editor::open("note".into(), directory.path(), host.0, false).unwrap();
+        let mut editor = Editor::open("note".into(), directory.path(), host.0, true).unwrap();
         let handle = editor.control.handle();
         assert_ne!(unsafe { IsWindowVisible(handle) }, 0);
         let before = desktop::rect(handle).unwrap();
@@ -951,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn native_editor_migrates_rich_text_resizes_and_preserves_picture_originals() {
+    fn legacy_html_import_preserves_both_bodies_and_original_images() {
         let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("notes").join(asset_key(b"note"));
@@ -974,24 +801,18 @@ mod tests {
             unsafe { GetAncestor(editor.control.handle(), GA_ROOT) },
             editor.control.handle()
         );
-        assert!(editor.control.text().contains("你好"));
-        let rendered = editor.control.rtf(false).unwrap();
-        assert_eq!(
-            rtf::selected_picture(&rendered),
-            rtf::Picture::new("img-123", 35),
-            "{rendered}"
-        );
-        editor.control.select(&CHARRANGE { cpMin: 2, cpMax: 3 });
-        editor.resize_image(-10).unwrap();
-        editor.control.select(&CHARRANGE { cpMin: 0, cpMax: 2 });
-        editor.action("italic").unwrap();
-        editor.save().unwrap();
-        let saved: Document = config::read_json(&root.join("document.json")).unwrap();
-        let native = saved.rich_rtf.unwrap();
+        let before = editor.control.text();
         assert!(
-            native.contains(r"{\*\whitefoximage img-123 25}") && native.contains(r"\b\i"),
-            "{native}"
+            before.contains("**你好**")
+                && before.contains("note-image:img-123")
+                && before.contains("width=\"108\""),
+            "{before}"
         );
+        assert!(before.ends_with("Markdown 正文"));
+        editor.control.replace_text("新增");
+        editor.save().unwrap();
+        let saved: Document = config::read_json(&editor.path).unwrap();
+        assert_eq!(saved.format, Format::Markdown);
         assert_eq!(saved.rich, html);
         assert_eq!(
             fs::read_to_string(root.join("images/img-123")).unwrap(),
@@ -999,47 +820,50 @@ mod tests {
         );
         drop(editor);
         let editor = Editor::open("note".into(), directory.path(), host.0, false).unwrap();
-        assert_eq!(
-            rtf::selected_picture(&editor.control.rtf(false).unwrap()),
-            rtf::Picture::new("img-123", 25)
+        assert_eq!(editor.control.text(), saved.markdown);
+        assert_eq!(saved.markdown.matches("你好").count(), 1);
+    }
+
+    #[test]
+    fn legacy_rtf_import_keeps_hyperlinks_and_paragraph_images() {
+        let host = Host::new();
+        let file_id = "a".repeat(64);
+        let body = rtf::document(&format!(
+            r#"before\par\pard{{\*\whitefoximage img-123 30}}\par after {{\field{{\*\fldinst HYPERLINK "https://example.com/"}}{{\fldrslt site}}}} {{\field{{\*\fldinst HYPERLINK "note-file:{file_id}"}}{{\fldrslt report}}}}"#
+        ));
+        let result = native::import_markdown(host.0, &body).unwrap();
+        assert!(
+            result.contains("note-image:img-123")
+                && result.contains("width=\"93\"")
+                && result.contains("after"),
+            "{result}"
+        );
+        assert!(
+            result.contains("[site](<https://example.com/>)"),
+            "{result}"
+        );
+        assert!(
+            result.contains(&format!("[report](<note-file:{file_id}>)")),
+            "{result}"
         );
     }
 
     #[test]
-    fn switching_from_split_to_rich_restores_a_picture_after_a_paragraph_reset() {
+    fn active_markdown_does_not_merge_a_hidden_rich_body() {
         let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("notes").join(asset_key(b"switch"));
-        fs::create_dir_all(root.join("images")).unwrap();
-        let image = png_bytes(DynamicImage::new_rgb8(96, 64)).unwrap();
-        let id = asset_key(&image);
-        let original = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&image));
-        fs::write(root.join("images").join(&id), &original).unwrap();
-        let rich = rtf::document(&format!(
-            r"before\par\pard{{\*\whitefoximage {id} 30}}\par after"
-        ));
+        fs::create_dir_all(&root).unwrap();
         let source = "# 测试\n\n- [ ] 合成数据";
-        fs::write(
-            root.join("document.json"),
-            serde_json::json!({"format":"markdown","markdown_mode":"split",
-                "markdown":source,"rich_rtf":rich})
-            .to_string(),
-        )
-        .unwrap();
+        let original = serde_json::json!({"format":"markdown","markdown_mode":"split",
+            "markdown":source,"rich_rtf":rtf::document("old")})
+        .to_string();
+        fs::write(root.join("document.json"), &original).unwrap();
         let mut editor = Editor::open("switch".into(), directory.path(), host.0, true).unwrap();
-        let _ui = bind_panel(&mut editor);
-        for _ in 0..2 {
-            editor.action("rich").unwrap();
-            let saved = editor.control.rtf(false).unwrap();
-            assert_eq!(rtf::selected_picture(&saved), rtf::Picture::new(&id, 30));
-            assert!(editor.control.text().contains("after"));
-            editor.action("markdown").unwrap();
-            assert_eq!(editor.control.text(), source);
-        }
-        assert_eq!(
-            fs::read_to_string(root.join("images").join(id)).unwrap(),
-            original
-        );
+        let ui = bind_panel(&mut editor);
+        assert_eq!(ui.get_document(), source);
+        editor.save().unwrap();
+        assert_eq!(fs::read_to_string(&editor.path).unwrap(), original);
     }
 
     fn bind_panel(editor: &mut Editor) -> crate::Panel {
@@ -1086,7 +910,6 @@ mod tests {
         ui.window().set_size(slint::PhysicalSize::new(368, 615));
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
-        editor.action("markdown").unwrap();
         editor.action("md-view").unwrap();
         let draw = || {
             let size = ui.window().size();
@@ -1097,7 +920,7 @@ mod tests {
             });
             pixels
                 .into_iter()
-                .skip(230 * size.width as usize)
+                .skip(ui.get_note_body_top() as usize * size.width as usize)
                 .collect::<Vec<_>>()
         };
         let before = draw();
@@ -1139,7 +962,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("split".into(), directory.path(), host.0, true).unwrap();
         let ui = bind_panel(&mut editor);
-        editor.action("markdown").unwrap();
         editor.control.replace_text("# 标题\n\n**并排看**");
         editor.control.select(&CHARRANGE { cpMin: 3, cpMax: 3 });
         editor.action("md-split").unwrap();
@@ -1159,9 +981,8 @@ mod tests {
         editor.action("md-view").unwrap();
         assert_eq!(ui.get_document(), "# 标😀甲题\n\n**并排看**");
         key(&ui, "乙");
-        editor.action("rich").unwrap();
+        editor.save().unwrap();
         assert_eq!(editor.document.markdown, "# 标😀甲乙题\n\n**并排看**");
-        editor.action("markdown").unwrap();
         assert_eq!(ui.get_document(), editor.document.markdown.as_str());
         assert!(editor.layout.is_none());
     }
@@ -1172,7 +993,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("ime".into(), directory.path(), host.0, true).unwrap();
         let ui = bind_panel(&mut editor);
-        editor.action("markdown").unwrap();
         editor.action("md-view").unwrap();
         ui.invoke_editor_overlay_edited("你".into());
         editor.poll().unwrap();
@@ -1201,7 +1021,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("format".into(), directory.path(), host.0, true).unwrap();
         let ui = bind_panel(&mut editor);
-        editor.action("markdown").unwrap();
         editor
             .control
             .replace_text("**甲乙** [链接](https://example.com)\n\n");
@@ -1231,12 +1050,11 @@ mod tests {
     }
 
     #[test]
-    fn markdown_checkboxes_edit_only_when_enabled() {
+    fn viewing_allows_only_checkbox_toggles_and_saves_them_unless_trashed() {
         let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("box".into(), directory.path(), host.0, true).unwrap();
         let ui = bind_panel(&mut editor);
-        editor.action("markdown").unwrap();
         editor.control.replace_text("- [ ] 清单");
         editor.action("md-view").unwrap();
         let (x, y) = editor.preview.as_ref().unwrap().checkbox_point().unwrap();
@@ -1249,7 +1067,23 @@ mod tests {
         ui.invoke_editor_content_pressed(x, y, false, false);
         ui.invoke_editor_overlay_edited("改动".into());
         key(&ui, "x");
-        assert_eq!(ui.get_document(), "- [x] 清单");
+        editor.poll().unwrap();
+        assert_eq!(ui.get_document(), "- [ ] 清单");
+        let saved: Document = config::read_json(&editor.path).unwrap();
+        assert_eq!(saved.markdown, "- [ ] 清单");
+        ui.set_read_only(true);
+        ui.invoke_editor_content_pressed(x, y, false, false);
+        editor.save().unwrap();
+        assert_eq!(ui.get_document(), "- [ ] 清单");
+        ui.set_read_only(false);
+        ui.invoke_editor_content_pressed(x, y, false, false);
+        editor.set_editing(true).unwrap();
+        ui.set_editing(true);
+        editor.action("md-edit").unwrap();
+        assert_eq!(editor.control.text(), "- [x] 清单");
+        drop(editor);
+        let restored = Editor::open("box".into(), directory.path(), host.0, false).unwrap();
+        assert_eq!(restored.control.text(), "- [x] 清单");
     }
 
     #[test]
@@ -1258,7 +1092,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("search".into(), directory.path(), host.0, true).unwrap();
         let ui = bind_panel(&mut editor);
-        editor.action("markdown").unwrap();
         editor.control.replace_text("Fox fox Foxes Fox");
         editor.action("md-view").unwrap();
         let mut find = i_slint_core::items::KeyEvent::default();
@@ -1285,7 +1118,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("long".into(), directory.path(), host.0, true).unwrap();
         let ui = bind_panel(&mut editor);
-        editor.action("markdown").unwrap();
         let text = "## 日程\n\n普通文字、**加粗**、*斜体* 和 [链接](https://example.com)。\n\n"
             .repeat(250);
         editor.control.replace_text(&text);
@@ -1308,14 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn rich_hyperlinks_and_attachments_survive_native_streaming() {
-        use windows_sys::Win32::{
-            Foundation::POINT,
-            UI::{
-                Controls::EM_POSFROMCHAR,
-                WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP},
-            },
-        };
+    fn markdown_hyperlinks_and_attachments_survive_save_and_reopen() {
         let host = Host::new();
         unsafe { ShowWindow(host.0, SW_SHOWNOACTIVATE) };
         let directory = tempfile::tempdir().unwrap();
@@ -1331,9 +1156,9 @@ mod tests {
         editor.insert_attachment(&attachment).unwrap();
         editor.save().unwrap();
         let saved: Document = config::read_json(&editor.path).unwrap();
-        let content = saved.rich_rtf.unwrap();
+        let content = saved.markdown;
         assert!(
-            content.contains("HYPERLINK") && content.contains("note-file:"),
+            content.contains("[链接](<https://") && content.contains("note-file:"),
             "{content}"
         );
         assert!(
@@ -1355,30 +1180,6 @@ mod tests {
 
         drop(editor);
         let editor = Editor::open("note".into(), directory.path(), host.0, false).unwrap();
-        let handle = editor.control.handle();
-        let click = |text| {
-            let position = editor.control.find(0, text).unwrap().cpMin;
-            let mut point = POINT::default();
-            unsafe {
-                SendMessageW(
-                    handle,
-                    EM_POSFROMCHAR,
-                    &mut point as *mut _ as usize,
-                    position as isize,
-                );
-                let location = (((point.y + 4) << 16) | (point.x + 3)) as isize;
-                SendMessageW(handle, WM_LBUTTONDOWN, 1, location);
-                SendMessageW(handle, WM_LBUTTONUP, 0, location);
-            }
-            editor.control.take_link()
-        };
-        assert_eq!(
-            click("链接").as_deref(),
-            Some("https://example.com/a?x=1&y=2")
-        );
-        assert_eq!(
-            click("报告").as_deref(),
-            Some(format!("note-file:{id}").as_str())
-        );
+        assert_eq!(editor.control.text(), content);
     }
 }

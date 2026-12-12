@@ -2,16 +2,16 @@ use crate::desktop;
 use std::{
     cell::Cell,
     io,
-    mem::{ManuallyDrop, size_of},
+    mem::size_of,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     slice,
 };
 use windows::Win32::{
     System::Ole::{OleInitialize, OleUninitialize},
-    UI::{Controls::RichEdit::*, Shell::SHCreateMemStream},
+    UI::Controls::RichEdit::*,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{IUnknown, Interface, PWSTR};
 use windows_sys::Win32::{
     Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     System::{
@@ -22,8 +22,8 @@ use windows_sys::Win32::{
     UI::{
         Controls::{
             Dialogs::{
-                CommDlgExtendedError, FR_DOWN, FR_MATCHCASE, GetOpenFileNameW, OFN_FILEMUSTEXIST,
-                OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+                CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             EM_EMPTYUNDOBUFFER, EM_GETMODIFY, EM_REPLACESEL, EM_SETMARGINS, EM_SETMODIFY,
             EM_SETREADONLY,
@@ -35,12 +35,12 @@ use windows_sys::Win32::{
             },
             KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_INSERT, VK_SHIFT, VK_V},
         },
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW},
+        Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW},
         WindowsAndMessaging::*,
     },
 };
 
-const STREAM_LIMIT: usize = 128 * 1024 * 1024;
+const CLIPBOARD_LIMIT: usize = 128 * 1024 * 1024;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
@@ -53,17 +53,8 @@ pub(super) fn preview_focused() {
     LAST_EDITOR.set(null_mut());
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Style {
-    Bold,
-    Italic,
-    Strike,
-    Bullet,
-}
-
 pub(super) struct Control {
     handle: HWND,
-    owner: HWND,
     library: HMODULE,
     ole_initialized: bool,
     events: Box<EditEvents>,
@@ -74,7 +65,6 @@ struct EditEvents {
     paste: Cell<bool>,
     composing: Cell<bool>,
     candidate_lists: Cell<u32>,
-    link: Cell<Option<CHARRANGE>>,
 }
 
 impl Control {
@@ -114,7 +104,6 @@ impl Control {
         };
         let control = Self {
             handle,
-            owner,
             library,
             ole_initialized,
             events: Box::default(),
@@ -122,23 +111,6 @@ impl Control {
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
-        if unsafe {
-            SetWindowSubclass(
-                owner,
-                Some(owner_window_proc),
-                handle as usize,
-                (&*control.events as *const EditEvents) as usize,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        control.send(EM_SETEVENTMASK, 0, ENM_LINK as isize);
-        control.send(
-            EM_SETEDITSTYLE,
-            SES_NOFOCUSLINKNOTIFY as usize,
-            SES_NOFOCUSLINKNOTIFY as isize,
-        );
         if unsafe {
             SetWindowSubclass(
                 handle,
@@ -222,22 +194,6 @@ impl Control {
         LAST_EDITOR.get() == self.handle
     }
 
-    pub fn take_link(&self) -> Option<String> {
-        let range = self.events.link.take()?;
-        let text = self.range_text(range);
-        let text = text.trim();
-        let target = if let Some(instruction) = text.strip_prefix("HYPERLINK ") {
-            instruction
-                .trim_start()
-                .strip_prefix('"')?
-                .split('"')
-                .next()?
-        } else {
-            text
-        };
-        Some(target.into())
-    }
-
     pub fn is_composing(&self) -> bool {
         if self.events.composing.get() {
             return true;
@@ -302,53 +258,6 @@ impl Control {
         self.send(EM_SETSCROLLPOS, 0, &point as *const _ as isize);
     }
 
-    pub fn find(&self, start: i32, text: &str) -> Option<CHARRANGE> {
-        let text = desktop::wide(text);
-        let mut found = FINDTEXTEXW {
-            chrg: CHARRANGE {
-                cpMin: start,
-                cpMax: -1,
-            },
-            lpstrText: PCWSTR(text.as_ptr()),
-            ..Default::default()
-        };
-        (self.send(
-            EM_FINDTEXTEXW,
-            (FR_DOWN | FR_MATCHCASE) as usize,
-            &mut found as *mut _ as isize,
-        ) >= 0)
-            .then_some(found.chrgText)
-    }
-
-    pub fn insert_image(
-        &self,
-        png: &[u8],
-        width: u32,
-        height: u32,
-        description: &str,
-    ) -> io::Result<()> {
-        let stream = unsafe { SHCreateMemStream(Some(png)) }
-            .ok_or_else(|| io::Error::other("无法创建记事图片流"))?;
-        let description = desktop::wide(description);
-        let image = RICHEDIT_IMAGE_PARAMETERS {
-            // Rich Edit takes dimensions in hundredths of a millimetre.
-            xWidth: (width * 2540 / 96) as i32,
-            yHeight: (height * 2540 / 96) as i32,
-            pwszAlternateText: PCWSTR(description.as_ptr()),
-            pIStream: ManuallyDrop::new(Some(stream)),
-            ..Default::default()
-        };
-        let result = self.send(EM_INSERTIMAGE, 0, &image as *const _ as isize) as i32;
-        drop(ManuallyDrop::into_inner(image.pIStream));
-        if result < 0 {
-            return Err(io::Error::other(format!(
-                "无法显示记事图片 (0x{:08X})",
-                result as u32
-            )));
-        }
-        Ok(())
-    }
-
     pub fn text(&self) -> String {
         let length = unsafe { GetWindowTextLengthW(self.handle) }.max(0) as usize;
         let mut text = vec![0; length + 1];
@@ -367,15 +276,6 @@ impl Control {
     }
 
     pub fn load_rtf(&self, text: &str) -> io::Result<()> {
-        self.stream_in(text, 0)?;
-        Ok(())
-    }
-
-    pub fn insert_rtf(&self, text: &str) -> io::Result<()> {
-        self.stream_in(text, SFF_SELECTION)
-    }
-
-    fn stream_in(&self, text: &str, flags: u32) -> io::Result<()> {
         let mut bytes = text.as_bytes();
         let mut stream = EDITSTREAM {
             dwCookie: (&mut bytes as *mut &[u8]) as usize,
@@ -384,70 +284,138 @@ impl Control {
         };
         self.send(
             EM_STREAMIN,
-            (SF_RTF | flags) as usize,
+            SF_RTF as usize,
             (&mut stream as *mut EDITSTREAM) as isize,
         );
         stream_result(&stream)
     }
+}
 
-    pub fn rtf(&self, selection: bool) -> io::Result<String> {
-        let mut bytes = Vec::<u8>::new();
-        let mut stream = EDITSTREAM {
-            dwCookie: (&mut bytes as *mut Vec<u8>) as usize,
-            dwError: 0,
-            pfnCallback: Some(stream_out),
-        };
-        self.send(
-            EM_STREAMOUT,
-            SF_RTF as usize | if selection { SFF_SELECTION as usize } else { 0 },
-            (&mut stream as *mut EDITSTREAM) as isize,
-        );
-        stream_result(&stream)?;
-        while bytes.last() == Some(&0) {
-            bytes.pop();
-        }
-        String::from_utf8(bytes).map_err(io::Error::other)
+/// Used only for old notes. The native RTF reader understands the code page,
+/// Unicode escapes, nested styles and hyperlink fields written by Rich Edit.
+pub(super) fn import_markdown(owner: HWND, input: &str) -> io::Result<String> {
+    use super::rtf;
+    let mut prefix = String::from("WhiteFoxLegacyPicture");
+    while input.contains(&prefix) {
+        prefix.push('x');
     }
+    let mut pictures = Vec::new();
+    let rtf = rtf::inflate(input, |picture| {
+        let index = pictures.len();
+        let width = 310 * u32::from(picture.width) / 100;
+        pictures.push(format!(
+            r#"<img src="note-image:{}" alt="图片" width="{width}">"#,
+            picture.id
+        ));
+        Ok(format!(r"{{\plain {prefix}{index}End}}"))
+    })?;
+    let control = Control::new(owner)?;
+    control.load_rtf(&rtf)?;
+    let mut result = control.formatted_text().map_err(io::Error::other)?;
+    for (index, image) in pictures.iter().enumerate() {
+        result = result.replace(&format!("{prefix}{index}End"), image);
+    }
+    Ok(result)
+}
 
-    pub fn toggle(&self, style: Style) {
-        if style == Style::Bullet {
-            let mut format = PARAFORMAT {
-                cbSize: size_of::<PARAFORMAT>() as u32,
-                ..Default::default()
-            };
-            self.send(EM_GETPARAFORMAT, 0, &mut format as *mut _ as isize);
-            format.wNumbering =
-                if format.dwMask.0 & PFM_NUMBERING.0 != 0 && format.wNumbering == PFN_BULLET {
-                    PARAFORMAT_NUMBERING(0)
-                } else {
-                    PFN_BULLET
-                };
-            format.dwMask = PFM_NUMBERING;
-            self.send(EM_SETPARAFORMAT, 0, &format as *const _ as isize);
-        } else {
-            let mask = match style {
-                Style::Bold => CFM_BOLD,
-                Style::Italic => CFM_ITALIC,
-                Style::Strike => CFM_STRIKEOUT,
-                Style::Bullet => unreachable!(),
-            };
-            let mut format = CHARFORMATW {
-                cbSize: size_of::<CHARFORMATW>() as u32,
-                ..Default::default()
-            };
-            self.send(
-                EM_GETCHARFORMAT,
-                SCF_SELECTION as usize,
-                &mut format as *mut _ as isize,
-            );
-            let enable = format.dwMask.0 & mask.0 == 0 || format.dwEffects.0 & mask.0 == 0;
-            format.dwMask = mask;
-            format.dwEffects = CFE_EFFECTS(if enable { mask.0 } else { 0 });
-            self.send(
-                EM_SETCHARFORMAT,
-                SCF_SELECTION as usize,
-                &format as *const _ as isize,
-            );
+impl Control {
+    fn formatted_text(&self) -> windows::core::Result<String> {
+        use super::{markdown_tools, rtf};
+        let mut pointer = null_mut::<std::ffi::c_void>();
+        self.send(EM_GETOLEINTERFACE, 0, &mut pointer as *mut _ as isize);
+        if pointer.is_null() {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_NOINTERFACE,
+            ));
+        }
+        // EM_GETOLEINTERFACE supplies one owned reference. Keep the control
+        // alive until the COM document and all its ranges have been released.
+        unsafe {
+            let document: ITextDocument2 = IUnknown::from_raw(pointer).cast()?;
+            let range = document.Range2(0, 0)?;
+            let length = range.GetStoryLength()?.saturating_sub(1);
+            let mut start = 0;
+            let mut output = String::new();
+            while start < length {
+                range.SetRange(start, start)?;
+                range.MoveEnd(tomCharFormat.0, 1)?;
+                let end = range.GetEnd()?.clamp(start + 1, length);
+                range.SetRange(start, end)?;
+                let font = range.GetFont()?;
+                let bold = font.GetBold()? == tomTrue.0;
+                let italic = font.GetItalic()? == tomTrue.0;
+                let strike = font.GetStrikeThrough()? == tomTrue.0;
+                let text = String::from_utf16_lossy(&range.GetText2(tomNoHidden.0)?);
+                let url = range.GetURL().unwrap_or_default().to_string();
+                let url = url.trim().trim_matches('"');
+                let link = rtf::file_attachment(url).is_some() || rtf::web_address(url).is_some();
+                let mut at = start;
+                for line in text.split_inclusive(['\r', '\u{b}']) {
+                    let body = line.trim_end_matches(['\r', '\u{b}']);
+                    if !body.is_empty()
+                        && (output.is_empty() || output.ends_with('\n'))
+                        && document.Range(at, at)?.GetPara()?.GetListType()? == tomListBullet.0
+                    {
+                        output.push_str("- ");
+                    }
+                    let content = body.trim();
+                    if content.is_empty() {
+                        output.push_str(body);
+                    } else {
+                        output.push_str(&body[..body.len() - body.trim_start().len()]);
+                        if strike {
+                            output.push_str("~~");
+                        }
+                        if bold {
+                            output.push_str("**");
+                        }
+                        if italic {
+                            output.push('*');
+                        }
+                        if link {
+                            output.push_str(&format!(
+                                "[{}](<{url}>)",
+                                markdown_tools::link_label(content)
+                            ));
+                        } else {
+                            for ch in content.chars() {
+                                if matches!(
+                                    ch,
+                                    '\\' | '*'
+                                        | '_'
+                                        | '~'
+                                        | '['
+                                        | ']'
+                                        | '<'
+                                        | '>'
+                                        | '#'
+                                        | '`'
+                                        | '|'
+                                ) {
+                                    output.push('\\');
+                                }
+                                output.push(ch);
+                            }
+                        }
+                        if italic {
+                            output.push('*');
+                        }
+                        if bold {
+                            output.push_str("**");
+                        }
+                        if strike {
+                            output.push_str("~~");
+                        }
+                        output.push_str(&body[body.trim_end().len()..]);
+                    }
+                    if body.len() != line.len() {
+                        output.push('\n');
+                    }
+                    at += markdown_tools::count(line);
+                }
+                start = end;
+            }
+            Ok(output)
         }
     }
 }
@@ -460,7 +428,6 @@ impl Drop for Control {
                     LAST_EDITOR.set(null_mut());
                 }
                 DestroyWindow(self.handle);
-                RemoveWindowSubclass(self.owner, Some(owner_window_proc), self.handle as usize);
             }
             if self.ole_initialized {
                 OleUninitialize();
@@ -470,7 +437,6 @@ impl Drop for Control {
     }
 }
 
-// TOM ranges preserve exact hyperlink boundaries without moving the selection.
 fn stream_result(stream: &EDITSTREAM) -> io::Result<()> {
     let error = stream.dwError;
     if error == 0 {
@@ -494,23 +460,6 @@ unsafe extern "system" fn stream_in(
         *transferred = count as i32;
     }
     *bytes = rest;
-    0
-}
-
-unsafe extern "system" fn stream_out(
-    cookie: usize,
-    buffer: *mut u8,
-    available: i32,
-    transferred: *mut i32,
-) -> u32 {
-    let bytes = unsafe { &mut *(cookie as *mut Vec<u8>) };
-    let count = available.max(0) as usize;
-    if bytes.len() + count > STREAM_LIMIT {
-        unsafe { *transferred = 0 };
-        return 1;
-    }
-    bytes.extend_from_slice(unsafe { slice::from_raw_parts(buffer, count) });
-    unsafe { *transferred = available };
     0
 }
 
@@ -568,31 +517,6 @@ unsafe extern "system" fn edit_window_proc(
         events.candidate_lists.set(0);
     }
     result
-}
-
-unsafe extern "system" fn owner_window_proc(
-    window: HWND,
-    message: u32,
-    word: WPARAM,
-    parameter: LPARAM,
-    control: usize,
-    data: usize,
-) -> LRESULT {
-    if message == WM_NOTIFY && parameter != 0 {
-        let header = unsafe { &*(parameter as *const windows::Win32::UI::Controls::NMHDR) };
-        if header.hwndFrom.0 as usize == control && header.code == EN_LINK {
-            let link = unsafe { (parameter as *const ENLINK).read_unaligned() };
-            if link.msg == WM_LBUTTONUP
-                && (unsafe { GetWindowLongW(control as HWND, GWL_STYLE) } & ES_READONLY as i32 != 0
-                    || unsafe { GetKeyState(VK_CONTROL as i32) } < 0)
-            {
-                let events = unsafe { &*(data as *const EditEvents) };
-                events.link.set(Some(link.chrg));
-                return 1;
-            }
-        }
-    }
-    unsafe { DefSubclassProc(window, message, word, parameter) }
 }
 
 pub(super) fn open_web(owner: HWND, address: &str) -> io::Result<()> {
@@ -687,7 +611,7 @@ fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
             return None;
         }
         let size = GlobalSize(handle);
-        if size == 0 || size > STREAM_LIMIT {
+        if size == 0 || size > CLIPBOARD_LIMIT {
             return None;
         }
         let address = GlobalLock(handle);

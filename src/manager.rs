@@ -6,7 +6,7 @@ use crate::{
     desktop::{self, PanelAnchor},
     labels::{Hidden, Page},
     model,
-    notes::{Editor, Format},
+    notes::Editor,
     tray::{Menu, Tray},
 };
 use chrono::{Local, NaiveDate};
@@ -181,6 +181,7 @@ impl App {
             return;
         }
         if !same {
+            self.panel.invoke_dismiss_colors();
             self.close_note();
             self.workspace.reset_panel();
             self.panel.set_tasks(model(Vec::new()));
@@ -533,17 +534,26 @@ impl App {
         self.refresh();
     }
 
-    pub(super) fn add_label(&mut self) {
+    pub(super) fn add_label(&mut self, kind: LabelKind) {
+        let title = match kind {
+            LabelKind::Note => "新建记事本",
+            LabelKind::Task => "新建任务",
+        };
         let id = format!("label-{}", chrono::Utc::now().timestamp_micros());
         match Config::edit_labels(&self.directory.join("labels.json"), |labels| {
-            labels.push(json!({"id":id, "title":"新建标签", "type":"note"}));
+            labels.push(json!({"id":id, "title":title, "type":kind}));
             Ok(())
         }) {
             Ok(config) => {
                 if let Some(label) = config.labels.into_iter().find(|label| label.id == id) {
                     self.config.labels.push(label);
                 }
-                self.workspace.page = Page::Home;
+                if !matches!(
+                    (self.workspace.page, kind),
+                    (Page::Notes, LabelKind::Note) | (Page::Tasks, LabelKind::Task)
+                ) {
+                    self.workspace.page = Page::Home;
+                }
                 self.workspace.reveal_until = Some(Instant::now() + Duration::from_secs(3));
                 self.checked_reset_minute = None;
                 self.select_label(&id, None, true);
@@ -633,8 +643,6 @@ impl App {
             );
             match result {
                 Ok(mut note) => {
-                    self.panel
-                        .set_note_markdown(note.format() == Format::Markdown);
                     self.panel.set_markdown_mode(note.markdown_mode());
                     note.bind(&self.panel);
                     self.note = Some(note);
@@ -689,46 +697,12 @@ impl App {
     }
 
     pub(super) fn change_label_color(&mut self, index: i32) {
-        if let Some(id) = self.editable_label_id()
+        if let Some(id) = self.selected.clone()
+            && !self.prefs.labels.trash.contains(&id)
             && let Some(color) = LabelColor::ALL.get(index as usize)
         {
             let result = self.edit_label_property(&id, "color", json!(color));
             self.note_result(result);
-        }
-    }
-
-    pub(super) fn change_label_kind(&mut self, kind: LabelKind) {
-        let Some(id) = self.editable_label_id() else {
-            return;
-        };
-        if self
-            .config
-            .label(&id)
-            .is_none_or(|label| label.kind == kind)
-        {
-            return;
-        }
-        let result = (|| {
-            if let Some(note) = &mut self.note {
-                note.save()?;
-            }
-            self.edit_selected_config(&id, |label| crate::config::change_label_kind(label, kind))
-        })();
-        if result.is_ok() {
-            self.note = None;
-            self.workspace.task_being_edited = None;
-            self.panel.set_task_form_open(false);
-            self.panel.set_note_link_entry(false);
-            self.checked_reset_minute = None;
-            self.sync_editor_fields();
-        }
-        let changed = result.is_ok();
-        self.note_result(result);
-        if changed {
-            self.sync_note();
-            if let Some(note) = &self.note {
-                note.focus();
-            }
         }
     }
 
@@ -742,8 +716,6 @@ impl App {
         }
         if let Some(note) = &mut self.note {
             let result = note.action(action);
-            self.panel
-                .set_note_markdown(note.format() == Format::Markdown);
             self.panel.set_markdown_mode(note.markdown_mode());
             if matches!(action, "picture" | "file")
                 && let Some(click_away) = &self.click_away

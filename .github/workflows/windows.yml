@@ -1,7 +1,7 @@
 name: Windows editor tests
 on:
   push:
-    branches: [main, 'codex/markdown-editor']
+    branches: [main, 'codex/**']
   workflow_dispatch:
 permissions:
   contents: read

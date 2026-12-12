@@ -3,8 +3,6 @@ use std::{cell::RefCell, fmt::Write, io};
 
 const HEADER: &str = r"{\rtf1\ansi\deff0\uc1{\fonttbl{\f0\fnil Microsoft YaHei UI;}{\f1\fmodern Consolas;}}\f0\fs20 ";
 const IMAGE: &str = r"{\*\whitefoximage ";
-const PICTURE: &str = r"{\pict";
-const DESCRIPTION: &str = r"{\sn wzDescription}{\sv whitefox-";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Picture<'a> {
@@ -22,10 +20,6 @@ impl<'a> Picture<'a> {
 
     pub fn reference(&self, out: &mut String) {
         let _ = write!(out, "{IMAGE}{} {}}}", self.id, self.width);
-    }
-
-    pub fn description(&self) -> String {
-        format!("whitefox-{}-{}", self.id, self.width)
     }
 }
 
@@ -70,39 +64,6 @@ pub(super) fn web_address(value: &str) -> Option<url::Url> {
 pub(super) fn file_attachment(target: &str) -> Option<&str> {
     let id = target.strip_prefix("note-file:")?;
     (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
-}
-
-pub(super) fn start_link(out: &mut String, target: &str) {
-    out.push_str(r#"{\field{\*\fldinst HYPERLINK ""#);
-    write_text(out, target);
-    out.push_str(r#""}{\fldrslt "#);
-}
-
-pub(super) fn hyperlink(label: &str, target: &str) -> String {
-    let mut out = String::new();
-    start_link(&mut out, target);
-    write_text(&mut out, label);
-    out.push_str("}}");
-    document(&out)
-}
-
-fn in_picture(group: &str) -> Option<Picture<'_>> {
-    let text = group.split_once(DESCRIPTION)?.1.split_once('}')?.0;
-    let (id, width) = text.rsplit_once('-')?;
-    Picture::new(id, width.parse().ok()?)
-}
-
-pub(super) fn selected_picture(text: &str) -> Option<Picture<'_>> {
-    let group = text.split_once(PICTURE)?.1;
-    in_picture(group)
-}
-
-pub(super) fn compact(text: &str) -> io::Result<String> {
-    rewrite_groups(text, PICTURE, |group, out| {
-        let image = in_picture(group).ok_or_else(|| io::Error::other("记事图片缺少原件引用"))?;
-        image.reference(out);
-        Ok(())
-    })
 }
 
 pub(super) fn inflate(
@@ -292,7 +253,10 @@ mod tests {
         );
         assert!(result.contains(r"{\b \u22987? & \\}"), "{result}");
         assert!(!result.contains("ignored") && result.contains(r"{\*\whitefoximage img-123 35}"));
-        let rendered = inflate(&result, |picture| Ok(picture.description())).unwrap();
+        let rendered = inflate(&result, |picture| {
+            Ok(format!("whitefox-{}-{}", picture.id, picture.width))
+        })
+        .unwrap();
         assert!(rendered.contains("whitefox-img-123-35"));
     }
 }

@@ -121,7 +121,7 @@ impl View {
             let result = clipboard_png(owner)
                 .and_then(|data| data.map(|bytes| store_image(&path, &bytes)).transpose());
             match result {
-                Ok(Some((id, _))) => format!("note-image:{id}").into(),
+                Ok(Some(id)) => format!("note-image:{id}").into(),
                 Ok(None) => Default::default(),
                 Err(e) => {
                     errors.replace(Some(e));

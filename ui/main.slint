@@ -103,7 +103,7 @@ global Glyph {
     out property <string> pin: "M 9 3 H 17 M 10 4 L 9 10 L 5 14 H 19 L 15 10 L 16 4 M 12 14 V 22";
     out property <string> lock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 V 11 M 12 15 V 18";
     out property <string> unlock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 M 12 15 V 18";
-    out property <string> plus: "M 12 4 V 20 M 4 12 H 20";
+    out property <string> more: "M 4 11 A 1 1 0 1 1 4 13 A 1 1 0 1 1 4 11 M 12 11 A 1 1 0 1 1 12 13 A 1 1 0 1 1 12 11 M 20 11 A 1 1 0 1 1 20 13 A 1 1 0 1 1 20 11";
     out property <string> home: "M 2 11 L 12 3 L 22 11 M 5 10 V 21 H 10 V 15 H 14 V 21 H 19 V 10";
     out property <string> notes: "M 5 3 H 20 V 21 H 5 Z M 3 7 H 7 M 3 12 H 7 M 3 17 H 7 M 10 8 H 17 M 10 12 H 17 M 10 16 H 15";
     out property <string> tasks: "M 3 6 L 5 8 L 8 4 M 3 13 L 5 15 L 8 11 M 3 20 L 5 22 L 8 18 M 11 6 H 21 M 11 13 H 21 M 11 20 H 21";
@@ -242,6 +242,31 @@ global Footer {
     out property <length> center-from-bottom: 29px;
 }
 
+component NoteTool inherits Tap {
+    in property <string> text;
+    in property <string> glyph;
+    in property <bool> active;
+    in property <bool> italic;
+    in property <bool> bold;
+    callback hint(string);
+    height: 27px;
+    accessible-label: root.label == "" ? root.text : root.label;
+    border-width: 1px; border-radius: 5px;
+    border-color: root.active || root.focused ? #a68848 : #d4cbbb;
+    background: root.active ? #ffe18a : root.hovered ? #fff0be : #f8f5ed;
+    if root.glyph == "": Text {
+        text: root.text; color: #27241d; font-size: 13px;
+        font-italic: root.italic; font-weight: root.bold ? 700 : 400;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    if root.glyph != "": Path {
+        x: (parent.width - 15px) / 2; y: (parent.height - 15px) / 2;
+        width: 15px; height: 15px; viewbox-width: 24; viewbox-height: 24;
+        commands: root.glyph; stroke-width: 1.8px; stroke: #30291e; fill: transparent;
+    }
+    changed hovered => { root.hint(root.hovered ? root.label : ""); }
+}
+
 export component Sidebar inherits Window {
     title: "白狐标签";
     no-frame: true;
@@ -279,7 +304,7 @@ export component Sidebar inherits Window {
     callback toggle-hidden();
     callback toggle-lock();
     callback toggle-pin();
-    callback add-label();
+    callback add-label(task: bool);
     callback open-settings();
     callback dismiss-panel();
     callback reveal-last();
@@ -291,9 +316,9 @@ export component Sidebar inherits Window {
 
 
     TouchArea { clicked => { root.dismiss-panel(); } }
-    FoxMark { x: 12px; y: 19px; }
+    FoxMark { x: 12px; y: 12px; }
     HorizontalLayout {
-        x: 51px; y: 20px; width: parent.width - 61px; height: 30px; spacing: 3px;
+        x: parent.width - 136px; y: 13px; width: 120px; height: 30px; spacing: 4px;
         ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.menu; label: "菜单（备用）"; hint(text) => { root.hint = text; } }
         ToolbarIcon { width: 27px; height: 30px; glyph: root.show-hidden ? Glyph.eye : Glyph.eye-off;
             active: root.show-hidden; label: root.show-hidden ? "关闭隐藏标签显示" : "显示隐藏标签";
@@ -304,13 +329,13 @@ export component Sidebar inherits Window {
         ToolbarIcon { width: 27px; height: 30px; glyph: root.locked ? Glyph.lock : Glyph.unlock; active: root.locked;
             label: root.locked ? "解锁标签顺序" : "锁定标签顺序"; clicked => { root.toggle-lock(); }
             hint(text) => { root.hint = text; } }
-        ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.plus; label: "新增标签";
-            clicked => { root.add-label(); } hint(text) => { root.hint = text; } }
     }
-    Rectangle {
-        x: 16px; y: 66px;
-        width: parent.width - 32px; height: 1px;
-        background: #c6c5bc;
+    HorizontalLayout {
+        x: 16px; y: 55px; width: parent.width - 32px; height: 30px; spacing: 8px;
+        NoteTool { text: "＋ 记事本"; label: "新增记事本"; horizontal-stretch: 1;
+            clicked => { root.add-label(false); } }
+        NoteTool { text: "＋ 任务"; label: "新增任务标签"; horizontal-stretch: 1;
+            clicked => { root.add-label(true); } }
     }
     labels-view := ScrollView {
         x: 10px; y: 100px;
@@ -563,43 +588,16 @@ component ButtonDetails inherits VerticalLayout {
     }
 }
 
-component NoteTool inherits Tap {
-    in property <string> text;
-    in property <string> glyph;
-    in property <bool> active;
-    in property <bool> italic;
-    in property <bool> bold;
-    callback hint(string);
-    height: 27px;
-    accessible-label: root.label == "" ? root.text : root.label;
-    border-width: 1px; border-radius: 5px;
-    border-color: root.active || root.focused ? #a68848 : #d4cbbb;
-    background: root.active ? #ffe18a : root.hovered ? #fff0be : #f8f5ed;
-    if root.glyph == "": Text {
-        text: root.text; color: #27241d; font-size: 13px;
-        font-italic: root.italic; font-weight: root.bold ? 700 : 400;
-        horizontal-alignment: center; vertical-alignment: center;
-    }
-    if root.glyph != "": Path {
-        x: (parent.width - 15px) / 2; y: (parent.height - 15px) / 2;
-        width: 15px; height: 15px; viewbox-width: 24; viewbox-height: 24;
-        commands: root.glyph; stroke-width: 1.8px; stroke: #30291e; fill: transparent;
-    }
-    changed hovered => { root.hint(root.hovered ? root.label : ""); }
-}
-
 component ColorPicker inherits HorizontalLayout {
     in property <int> selected;
     callback picked(int);
-    callback hint(string);
     alignment: start; spacing: 4px;
     for swatch[index] in Palette.colors: Tap {
         label: swatch.name; width: 26px; height: 27px;
         background: swatch.accent; border-radius: 5px; border-width: 1px;
-        border-color: root.selected == index || self.focused ? #6e5b3e : #27242440;
+        border-color: root.selected == index || self.focused || self.hovered ? #6e5b3e : #27242440;
         accessible-checkable: true; accessible-checked: root.selected == index;
         clicked => { root.picked(index); }
-        changed hovered => { root.hint(self.hovered ? swatch.name : ""); }
         if root.selected == index: Text {
             text: "✓"; color: swatch.ink; font-size: 12px;
             horizontal-alignment: center; vertical-alignment: center;
@@ -608,9 +606,11 @@ component ColorPicker inherits HorizontalLayout {
 }
 
 export component Panel inherits Window {
-    out property <bool> md-visible: root.note && root.note-markdown && (!root.editing || root.markdown-mode != 0);
+    out property <bool> md-visible: root.note && (!root.editing || root.markdown-mode != 0);
     out property <bool> md-read-only: !root.editing || root.read-only;
-    private property <length> md-top: !root.editing ? 76px : (root.markdown-mode == 2 ? (root.height + 195px) / 2 + 4px : 230px);
+    out property <length> note-body-top: root.editing ? 144px : 76px;
+    private property <length> md-top: root.editing && root.markdown-mode == 2
+        ? (root.note-body-top + root.height - 35px) / 2 + 4px : root.note-body-top;
     title: "白狐标签 · 详情";
     no-frame: true;
     always-on-top: true;
@@ -625,7 +625,6 @@ export component Panel inherits Window {
     in property <bool> pinned;
     in property <string> note-error;
     in property <string> note-title;
-    in property <bool> note-markdown;
     in property <int> markdown-mode;
     in property <bool> note-link-entry;
     in property <int> palette;
@@ -661,7 +660,6 @@ export component Panel inherits Window {
     callback reload-config();
     callback quit();
     callback note-edit-title(string);
-    callback change-label-kind(bool);
     callback note-action(string);
     callback note-link(string);
     callback change-color(int);
@@ -688,7 +686,7 @@ export component Panel inherits Window {
         background: root.settings ? #ffe28b : Palette.colors[root.palette].accent;
         Text {
             x: 16px;
-            width: parent.width - (root.settings ? 68px : 138px); height: parent.height;
+            width: parent.width - (root.settings ? 68px : 178px); height: parent.height;
             text: root.settings ? "设置" : root.heading;
             color: root.header-ink;
             font-size: 19px; font-weight: 720;
@@ -696,12 +694,18 @@ export component Panel inherits Window {
             overflow: elide;
         }
         TouchArea {
-            width: parent.width - (root.settings ? 48px : 124px);
+            width: parent.width - (root.settings ? 48px : 161px);
             height: parent.height;
             mouse-cursor: move;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.left { root.begin-drag(); }
             }
+        }
+        if !root.settings && !root.read-only: ToolbarIcon {
+            x: parent.width - 155px; y: 14px;
+            glyph: Glyph.more; ink: root.header-ink; label: "标签颜色";
+            clicked => { colors.show(); }
+            hint(text) => { root.header-hint = text; }
         }
         if !root.settings: ToolbarIcon {
             x: parent.width - 118px; y: 14px;
@@ -723,6 +727,26 @@ export component Panel inherits Window {
             hint(text) => { root.header-hint = text; }
         }
     }
+    colors := PopupWindow {
+        x: root.width - 252px; y: 51px; width: 226px; height: 45px;
+        close-policy: close-on-click-outside;
+        forward-focus: color-keys;
+        color-keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape { colors.close(); return accept; }
+                return reject;
+            }
+            Rectangle {
+                background: #fffdf8; border-radius: 8px; border-width: 1px; border-color: #cbc6ba;
+                ColorPicker {
+                    x: 10px; y: 9px; width: 206px; height: 27px; selected: root.palette;
+                    picked(index) => { colors.close(); root.change-color(index); }
+                }
+            }
+        }
+    }
+    public function dismiss-colors() { colors.close(); }
+
     if !root.note && (!root.editing || root.settings): ScrollView {
         x: 10px; y: 74px;
         width: parent.width - 20px;
@@ -897,13 +921,6 @@ export component Panel inherits Window {
                     height: 31px; text: root.note-title;
                     placeholder-text: "标签名";
                     edited(text) => { root.note-edit-title(text); }
-                }
-                HorizontalLayout {
-                    height: 29px; spacing: 4px; alignment: start;
-                    NoteTool { width: 52px; text: "记事"; label: "切换至记事标签，保留任务配置";
-                        clicked => { root.change-label-kind(false); } hint(text) => { root.header-hint = text; } }
-                    NoteTool { width: 52px; text: "任务"; active: true; }
-                    ColorPicker { selected: root.palette; picked(index) => { root.change-color(index); } }
                 }
                 HorizontalLayout {
                     alignment: start; spacing: 4px;
@@ -1096,36 +1113,22 @@ export component Panel inherits Window {
     }
     private property <string> note-hint;
     if root.note && root.editing && !root.read-only: VerticalLayout {
-        x: 12px; y: 74px; width: parent.width - 24px; height: 130px;
+        x: 12px; y: 74px; width: parent.width - 24px; height: 62px;
         alignment: start; spacing: 6px;
-        LineEdit {
-            height: 29px; text: root.note-title;
-            placeholder-text: "标签名";
-            edited(text) => { root.note-edit-title(text); }
-        }
         HorizontalLayout {
-            height: 29px; spacing: 4px;
-            NoteTool { width: 52px; text: "记事"; active: true; }
-            NoteTool { width: 52px; text: "任务"; label: "转换为任务标签";
-                clicked => { root.change-label-kind(true); } hint(text) => { root.note-hint = text; } }
-            ColorPicker {
-                selected: root.palette; picked(index) => { root.change-color(index); }
-                hint(text) => { root.note-hint = text; }
+            height: 29px; spacing: 3px;
+            LineEdit {
+                height: 29px; horizontal-stretch: 1; text: root.note-title;
+                placeholder-text: "标签名";
+                edited(text) => { root.note-edit-title(text); }
             }
-        }
-        HorizontalLayout {
-            height: 27px; spacing: 3px; alignment: start;
-            NoteTool { width: 48px; text: "富文本"; active: !root.note-markdown;
-                clicked => { root.note-action("rich"); } }
-            NoteTool { width: 76px; text: "Markdown"; active: root.note-markdown;
-                clicked => { root.note-action("markdown"); } }
-            if root.note-markdown: NoteTool { width: 32px; glyph: Glyph.source; active: root.markdown-mode == 0;
+            NoteTool { width: 32px; glyph: Glyph.source; active: root.markdown-mode == 0;
                 label: "源码编辑"; clicked => { root.note-action("md-edit"); }
                 hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 32px; glyph: Glyph.eye; active: root.markdown-mode == 1;
+            NoteTool { width: 32px; glyph: Glyph.eye; active: root.markdown-mode == 1;
                 label: "视图编辑"; clicked => { root.note-action("md-view"); }
                 hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 32px; glyph: Glyph.split-horizontal; active: root.markdown-mode == 2;
+            NoteTool { width: 32px; glyph: Glyph.split-horizontal; active: root.markdown-mode == 2;
                 label: "上下对比，两个区域均可编辑"; clicked => { root.note-action("md-split"); }
                 hint(text) => { root.note-hint = text; } }
         }
@@ -1139,7 +1142,7 @@ export component Panel inherits Window {
                 clicked => { root.note-action("strike"); } hint(text) => { root.note-hint = text; } }
             NoteTool { width: 28px; glyph: Glyph.link; label: "插入超链接";
                 clicked => { root.note-action("link"); } hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 28px; text: "</>"; label: "代码";
+            NoteTool { width: 28px; text: "</>"; label: "代码";
                 clicked => { root.note-action("code"); } hint(text) => { root.note-hint = text; } }
             NoteTool { width: 28px; glyph: Glyph.file; label: "附加文件";
                 clicked => { root.note-action("file"); } hint(text) => { root.note-hint = text; } }
@@ -1147,16 +1150,12 @@ export component Panel inherits Window {
                 clicked => { root.note-action("picture"); } hint(text) => { root.note-hint = text; } }
             NoteTool { width: 28px; glyph: Glyph.bullets; label: "无序列表";
                 clicked => { root.note-action("bullet"); } hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 28px; glyph: Glyph.numbered; label: "有序列表";
+            NoteTool { width: 28px; glyph: Glyph.numbered; label: "有序列表";
                 clicked => { root.note-action("numbered"); } hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 28px; glyph: Glyph.check; label: "复选框";
+            NoteTool { width: 28px; glyph: Glyph.check; label: "复选框";
                 clicked => { root.note-action("check"); } hint(text) => { root.note-hint = text; } }
-            if root.note-markdown: NoteTool { width: 28px; text: "H"; bold: true; label: "标题";
+            NoteTool { width: 28px; text: "H"; bold: true; label: "标题";
                 clicked => { root.note-action("heading"); } hint(text) => { root.note-hint = text; } }
-            if !root.note-markdown: NoteTool { width: 25px; text: "−"; label: "缩小选中的图片";
-                clicked => { root.note-action("smaller"); } hint(text) => { root.note-hint = text; } }
-            if !root.note-markdown: NoteTool { width: 25px; text: "+"; label: "放大选中的图片";
-                clicked => { root.note-action("larger"); } hint(text) => { root.note-hint = text; } }
         }
         if root.note-link-entry: HorizontalLayout {
             height: 27px; spacing: 4px;
@@ -1170,7 +1169,7 @@ export component Panel inherits Window {
         }
     }
     if root.note && root.editing && root.note-hint != "": Hint {
-        x: 12px; y: 204px; width: parent.width - 24px; height: 23px; text: root.note-hint;
+        x: 12px; y: 45px; width: min(parent.width - 24px, 213px); height: 23px; text: root.note-hint;
     }
     if (root.note || root.editing) && root.note-error != "": Text {
         x: 12px; y: parent.height - 32px; width: parent.width - 24px; height: 29px;

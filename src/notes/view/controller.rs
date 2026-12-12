@@ -1767,7 +1767,9 @@ impl Controller {
                     )
                 })
         });
-        let interactive = has_target && self.interactive_at(cx, cy);
+        let interactive = has_target
+            && self.interactive_at(cx, cy)
+            && !(ui.get_read_only() && self.task_checkbox_hit(cx, cy).is_some());
         if interactive != self.hover_interactive {
             self.hover_interactive = interactive;
             ui.set_editor_hover_interactive(interactive);
@@ -2062,6 +2064,21 @@ impl Controller {
     pub fn press_at_mods(&mut self, cx: f32, cy: f32, ctrl: bool, shift: bool, ui: &AppWindow) {
         self.ctx_dismiss(ui);
         let now = std::time::Instant::now();
+        // Only a checklist marker is interactive in a note outside editing.
+        // An item in the trash must not be changed.
+        if !shift
+            && !ctrl
+            && !ui.get_read_only()
+            && let Some(off) = self.task_checkbox_hit(cx, cy)
+        {
+            self.ed.sel = Selection::caret(off);
+            self.ed.toggle_task_check();
+            self.reproject(ui);
+            if !ui.get_md_read_only() {
+                ui.invoke_editor_focus();
+            }
+            return;
+        }
         if ui.get_md_read_only() {
             if let Some(off) = self.hit_at(cx, cy) {
                 if let Some(target) = self.ed.footnote_def_target(off) {
@@ -2085,19 +2102,6 @@ impl Controller {
         };
         self.last_press = Some((now, cx, cy, click_count));
 
-        // task checkbox in the gutter? (plain click only — Shift+click there
-        // extends the selection like anywhere else, never toggles the box).
-        // Every physical click toggles, even a fast second one (click_count
-        // 2): a double-click on the box must toggle twice, not word-select.
-        if !shift && !ctrl {
-            if let Some(off) = self.task_checkbox_hit(cx, cy) {
-                self.ed.sel = Selection::caret(off);
-                self.ed.toggle_task_check();
-                self.reproject(ui);
-                ui.invoke_editor_focus();
-                return;
-            }
-        }
         // grabbing an image's bottom-right handle starts a resize drag
         // (applied once on release, one undo step)
         if !shift && !ctrl && click_count == 1 && !ui.get_md_read_only() {
