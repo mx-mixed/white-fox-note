@@ -39,17 +39,19 @@ enum Fit {
     Stretch,
     Center,
     Tile,
+    Width,
 }
 
 impl Fit {
-    // Matches the two rows of choices in background.slint.
-    const ALL: [Self; 6] = [
+    // Matches the order of choices in background.slint.
+    const ALL: [Self; 7] = [
         Self::Cover,
         Self::Contain,
         Self::ScaleDown,
         Self::Stretch,
         Self::Center,
         Self::Tile,
+        Self::Width,
     ];
 }
 
@@ -60,6 +62,8 @@ pub struct Background {
     image: bool,
     path: Option<PathBuf>,
     fit: Fit,
+    anchor_x: i32,
+    anchor_y: i32,
 }
 
 impl Default for Background {
@@ -69,6 +73,8 @@ impl Default for Background {
             image: false,
             path: None,
             fit: Fit::default(),
+            anchor_x: 50,
+            anchor_y: 50,
         }
     }
 }
@@ -131,6 +137,16 @@ pub(super) fn connect(panel: &Panel) {
     panel.on_format_color(color_hex);
     panel.on_parse_color(|text| parse_hex(&text).unwrap_or_default());
     panel.on_background_browse(|| with_app(App::pick_photo));
+    panel.on_preview_anchor(|x, y| with_app(|app| app.position_wallpaper(x, y)));
+    panel.on_cancel_anchor(|| with_app(App::cancel_anchor_preview));
+    panel.on_save_anchor(|x, y| {
+        with_app(|app| {
+            app.prefs.background.anchor_x = x.clamp(0, 100);
+            app.prefs.background.anchor_y = y.clamp(0, 100);
+            app.panel.set_picking_anchor(false);
+            app.save_background();
+        })
+    });
     panel.on_background_mode(|index| {
         with_app(|app| {
             if let Some(fit) = Fit::ALL.get(index as usize) {
@@ -149,6 +165,25 @@ pub(super) fn connect(panel: &Panel) {
 }
 
 impl App {
+    fn position_wallpaper(&self, x: i32, y: i32) {
+        self.sidebar.set_wallpaper_anchor_x(x.clamp(0, 100));
+        self.sidebar.set_wallpaper_anchor_y(y.clamp(0, 100));
+    }
+
+    pub(super) fn cancel_anchor_preview(&mut self) {
+        if self.panel.get_picking_anchor() {
+            let bg = &self.prefs.background;
+            self.position_wallpaper(bg.anchor_x, bg.anchor_y);
+            self.panel.set_picking_anchor(false);
+        }
+    }
+
+    fn set_photo(&self, image: Image) {
+        // Slint images share the decoded pixels between the two windows.
+        self.panel.set_background_photo(image.clone());
+        self.sidebar.set_wallpaper(image);
+    }
+
     fn sync_background(&self) {
         let bg = &self.prefs.background;
         let [r, g, b] = bg.color;
@@ -157,6 +192,11 @@ impl App {
         self.sidebar.set_wallpaper_color(color);
         self.sidebar.set_wallpaper_dark(dark);
         self.sidebar.set_wallpaper_fit(bg.fit as i32);
+        self.position_wallpaper(bg.anchor_x, bg.anchor_y);
+        self.panel
+            .set_background_anchor_x(bg.anchor_x.clamp(0, 100));
+        self.panel
+            .set_background_anchor_y(bg.anchor_y.clamp(0, 100));
         self.panel.set_background_color_value(color);
         self.panel.set_background_hex(color_hex(color));
         self.panel.set_background_dark(dark);
@@ -184,7 +224,7 @@ impl App {
         self.background_load = None;
         self.panel.set_background_loading(false);
         self.panel.set_background_error(Default::default());
-        self.sidebar.set_wallpaper(Image::default());
+        self.set_photo(Image::default());
         if self.prefs.background.image
             && let Some(path) = self.prefs.background.path.clone()
         {
@@ -217,7 +257,7 @@ impl App {
         self.panel.set_background_loading(false);
         match result {
             Ok(pixels) => {
-                self.sidebar.set_wallpaper(Image::from_rgba8(pixels));
+                self.set_photo(Image::from_rgba8(pixels));
                 if self.prefs.background.path.as_ref() != Some(&pending.path) {
                     self.prefs.background.path = Some(pending.path);
                     self.save_background();
@@ -314,7 +354,7 @@ mod tests {
         assert!((63..=64).contains(&r) && (127..=128).contains(&g) && g == b);
 
         click(win, 199., 94.);
-        click(win, 288., 255.);
+        click(win, 288., 236.);
         click(win, 298., 318.);
         assert!(panel.get_picking_color());
         click(win, 241., 317.);
@@ -354,6 +394,130 @@ mod tests {
         with_app(App::open_settings);
         assert!(!panel.get_picking_color() && !panel.get_background_open());
         assert_eq!(saved().background.color, [18, 171, 205]);
+        APP.set(None);
+    }
+
+    #[test]
+    fn tall_wallpaper_keeps_the_anchor_when_the_sidebar_changes_height() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = test_app(directory.path(), serde_json::json!({"labels":[]}));
+        app.sidebar.show().unwrap();
+        let bar = app.sidebar.window();
+        let mut pixels = Pixels::new(216, 800);
+        for (i, p) in pixels.make_mut_slice().iter_mut().enumerate() {
+            *p = Rgba8Pixel {
+                r: (i / 216 / 4) as u8,
+                g: 0,
+                b: 0,
+                a: 255,
+            };
+        }
+        app.set_photo(Image::from_rgba8(pixels));
+        let sample = |fit: Fit, height: u32, anchor: i32, expected_row: u32| {
+            bar.set_size(PhysicalSize::new(216, height + 65));
+            app.sidebar.set_wallpaper_fit(fit as i32);
+            app.position_wallpaper(50, anchor);
+            let pixel = bar.take_snapshot().unwrap().as_slice()[150 * 216 + 108];
+            assert!(
+                pixel.r.abs_diff((expected_row / 4) as u8) <= 1 && pixel.g == 0,
+                "{fit:?} height={height} y={anchor}%: {pixel:?}"
+            );
+        };
+        for fit in [Fit::Width, Fit::Center, Fit::Cover] {
+            for height in [300, 500] {
+                sample(fit, height, 0, 150);
+                sample(fit, height, 25, 150 + (800 - height) / 4);
+                sample(fit, height, 50, 150 + (800 - height) / 2);
+                sample(fit, height, 100, 150 + 800 - height);
+            }
+        }
+        // When the whole image fits, top and bottom control the spare space.
+        sample(Fit::Width, 900, 0, 150);
+        sample(Fit::Width, 900, 100, 50);
+        // Width determines scale, even for a very tall source.
+        bar.set_size(PhysicalSize::new(108, 365));
+        app.position_wallpaper(50, 100);
+        let p = bar.take_snapshot().unwrap().as_slice()[150 * 108 + 55];
+        assert!(p.r.abs_diff(125) <= 1 && p.g == 0, "{p:?}");
+    }
+
+    #[test]
+    fn anchor_preview_and_save_are_independent_of_the_photo_file() {
+        use slint::platform::{Key, WindowEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path(), serde_json::json!({"labels":[]}));
+        app.prefs =
+            serde_json::from_str(r#"{"background":{"image":true,"fit":"center"}}"#).unwrap();
+        app.load_background();
+        app.set_photo(Image::from_rgba8(Pixels::new(200, 800)));
+        connect(&app.panel);
+        app.open_settings();
+        let sidebar = app.sidebar.clone_strong();
+        let panel = app.panel.clone_strong();
+        let window = panel.window();
+        window.set_size(PhysicalSize::new(368, crate::SETTINGS_HEIGHT as u32));
+        APP.set(Some(app));
+        let at = || {
+            (
+                sidebar.get_wallpaper_anchor_x(),
+                sidebar.get_wallpaper_anchor_y(),
+            )
+        };
+        let saved = || -> Background {
+            serde_json::from_slice::<Preferences>(
+                &std::fs::read(dir.path().join("preferences.json")).unwrap(),
+            )
+            .unwrap()
+            .background
+        };
+        let edit = || {
+            click(window, 252., 281.);
+            assert!(panel.get_picking_anchor());
+        };
+        click(window, 80., 151.);
+        assert_eq!(at(), (50, 50));
+        click(window, 70., 281.);
+        assert_eq!(saved().fit, Fit::Width);
+        edit();
+        click(window, 305., 105.);
+        assert_eq!(at(), (50, 0));
+        click(window, 305., 232.);
+        assert_eq!(at(), (50, 100));
+        assert_eq!(saved().anchor_y, 50);
+        click(window, 80., 380.);
+        assert_eq!(at(), (50, 50));
+        edit();
+        click(window, 138., 128.);
+        assert_eq!(at(), (50, 25));
+        click(window, 262., 380.);
+        assert!(!panel.get_picking_anchor());
+        assert_eq!(saved().anchor_y, 25);
+        edit();
+        click(window, 305., 165.);
+        assert_eq!(at(), (50, 50));
+        click(window, 26., 29.);
+        assert_eq!(at(), (50, 25));
+        edit();
+        click(window, 240., 290.);
+        click(window, 118., 328.);
+        assert_eq!(at(), (75, 25));
+        click(window, 179., 328.);
+        assert_eq!(at(), (75, 50));
+        click(window, 148., 210.);
+        assert_ne!(at(), (75, 50));
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Escape.into(),
+        });
+        assert_eq!(at(), (50, 25));
+        edit();
+        click(window, 305., 232.);
+        with_app(App::close_panel);
+        assert_eq!(at(), (50, 25));
+        assert!(!panel.get_picking_anchor());
+        panel.invoke_background_reset();
+        assert_eq!(at(), (50, 50));
+        assert_eq!(saved().anchor_y, 50);
+        assert_eq!(panel.get_background_photo().size().width, 0);
         APP.set(None);
     }
 
@@ -399,6 +563,16 @@ mod tests {
         picture(432, 216);
         sample(Fit::ScaleDown, 35, 225, red);
         sample(Fit::Center, 35, 225, blue);
+        app.position_wallpaper(0, 0);
+        sample(Fit::Center, 35, 125, red);
+        sample(Fit::Contain, 35, 105, red);
+        sample(Fit::Cover, 35, 125, red);
+        app.position_wallpaper(100, 100);
+        sample(Fit::Center, 35, 125, gray);
+        sample(Fit::Contain, 35, 105, gray);
+        sample(Fit::Cover, 180, 125, red);
+        sample(Fit::Stretch, 35, 105, red);
+        sample(Fit::Tile, 35, 105, red);
     }
 
     #[test]
@@ -421,7 +595,7 @@ mod tests {
         click(window, 199., 94.);
         assert!(panel.get_background_image());
         assert_eq!(panel.get_background_fit(), Fit::Contain as i32);
-        click(window, 288., 255.);
+        click(window, 288., 236.);
         let saved = || -> Preferences {
             serde_json::from_slice(&std::fs::read(dir.path().join("preferences.json")).unwrap())
                 .unwrap()

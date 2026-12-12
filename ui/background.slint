@@ -1,18 +1,38 @@
 import { Tap, Glyph, Symbol } from "shared.slint";
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Slider } from "std-widgets.slint";
 
 // The mode indices match Fit::ALL and the choice grid below.
-export component Wallpaper inherits Image {
+export component Wallpaper inherits Rectangle {
+    in property <image> source;
     in property <int> mode;
-    private property <bool> oversized: self.source.width * 1px > self.width
-        || self.source.height * 1px > self.height;
-    image-fit: root.mode == 0 ? ImageFit.cover
-        : root.mode == 1 || (root.mode == 2 && root.oversized) ? ImageFit.contain
-        : root.mode == 3 ? ImageFit.fill : ImageFit.preserve;
-    horizontal-tiling: root.mode == 5 ? ImageTiling.repeat : ImageTiling.none;
-    vertical-tiling: root.mode == 5 ? ImageTiling.repeat : ImageTiling.none;
-    horizontal-alignment: root.mode == 5 ? ImageHorizontalAlignment.left : ImageHorizontalAlignment.center;
-    vertical-alignment: root.mode == 5 ? ImageVerticalAlignment.top : ImageVerticalAlignment.center;
+    in property <int> anchor-x;
+    in property <int> anchor-y;
+    private property <float> sx: root.width / (max(1, root.source.width) * 1px);
+    private property <float> sy: root.height / (max(1, root.source.height) * 1px);
+    private property <float> ratio: max(0.000001,
+        root.mode == 0 ? max(sx, sy) : root.mode == 1 ? min(sx, sy)
+        : root.mode == 2 ? min(1, min(sx, sy)) : root.mode == 6 ? sx : 1);
+    private property <bool> full: root.mode == 3 || root.mode == 5;
+
+    // Align the same relative point in the image and the viewport. Clip in
+    // source pixels so a very tall image never needs a giant scaled surface.
+    Image {
+        source: root.source;
+        width: root.full ? root.width : min(root.width, root.source.width * root.ratio * 1px);
+        height: root.full ? root.height : min(root.height, root.source.height * root.ratio * 1px);
+        x: (root.width - self.width) * root.anchor-x / 100;
+        y: (root.height - self.height) * root.anchor-y / 100;
+        source-clip-width: root.full ? root.source.width
+            : min(root.source.width, max(1, round(self.width / 1px / root.ratio)));
+        source-clip-height: root.full ? root.source.height
+            : min(root.source.height, max(1, round(self.height / 1px / root.ratio)));
+        source-clip-x: round((root.source.width - self.source-clip-width) * root.anchor-x / 100);
+        source-clip-y: round((root.source.height - self.source-clip-height) * root.anchor-y / 100);
+        image-fit: fill;
+        horizontal-tiling: root.mode == 5 ? ImageTiling.repeat : ImageTiling.none;
+        vertical-tiling: root.mode == 5 ? ImageTiling.repeat : ImageTiling.none;
+        horizontal-alignment: left; vertical-alignment: top;
+    }
 }
 
 component Choice inherits Tap {
@@ -146,6 +166,107 @@ export component BackgroundColorEditor inherits FocusScope {
     }
 }
 
+component PercentRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <float> amount;
+    callback adjust(float);
+    spacing: 7px;
+    Text {
+        text: root.label; width: 34px; font-size: 13px; color: #514b40;
+        vertical-alignment: center;
+    }
+    Slider {
+        accessible-label: root.label + "锚点";
+        minimum: 0; maximum: 100; step: 1;
+        value <=> root.amount;
+        changed(v) => { root.adjust(v); }
+    }
+    Text {
+        text: round(root.amount) + "%"; width: 44px; font-size: 13px;
+        horizontal-alignment: right; vertical-alignment: center; color: #332f27;
+    }
+}
+
+export component AnchorEditor inherits FocusScope {
+    in property <image> photo;
+    in property <int> initial-x;
+    in property <int> initial-y;
+    callback preview(int, int);
+    callback save(int, int);
+    callback cancel();
+    private property <float> ax: root.initial-x;
+    private property <float> ay: root.initial-y;
+    function choose(px: float, py: float) {
+        root.ax = round(clamp(px, 0, 100));
+        root.ay = round(clamp(py, 0, 100));
+        root.preview(root.ax, root.ay);
+    }
+    init => { self.focus(); }
+    key-pressed(e) => {
+        if e.text == Key.Escape { root.cancel(); return accept; }
+        if e.text == Key.Return { root.save(root.ax, root.ay); return accept; }
+        return reject;
+    }
+
+    // Keep the marker relative to the actual bitmap, not its letterboxing.
+    canvas := Rectangle {
+        x: 0px; y: 0px; width: parent.width - 92px; height: max(45px, parent.height - 139px);
+        background: #343432; border-radius: 10px;
+        private property <float> zoom: min((self.width - 20px) / (max(1, root.photo.width) * 1px),
+            (self.height - 20px) / (max(1, root.photo.height) * 1px));
+        picture := Image {
+            width: max(1px, root.photo.width * canvas.zoom * 1px);
+            height: max(1px, root.photo.height * canvas.zoom * 1px);
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            source: root.photo; image-fit: fill;
+        }
+        Marker {
+            x: picture.x + picture.width * root.ax / 100 - self.width / 2;
+            y: picture.y + picture.height * root.ay / 100 - self.height / 2;
+            background: #24232069;
+            Rectangle { x: 6px; y: 6px; width: 4px; height: 4px; border-radius: 2px; background: #ffe28b; }
+        }
+        TouchArea {
+            mouse-cursor: crosshair;
+            function position() {
+                root.choose(100 * (self.mouse-x - picture.x) / picture.width,
+                            100 * (self.mouse-y - picture.y) / picture.height);
+            }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.focus(); self.position();
+                }
+            }
+            moved => { if self.pressed { self.position(); } }
+        }
+    }
+    VerticalLayout {
+        x: canvas.width + 10px; y: 0px; width: 82px; height: canvas.height; spacing: 7px;
+        for option[i] in ["顶部", "居中", "底部"]: Choice {
+            label: option; selected: root.ay == i * 50; vertical-stretch: 1;
+            clicked => { root.choose(root.ax, i * 50); }
+        }
+    }
+    PercentRow {
+        y: canvas.height + 7px; width: parent.width; height: 36px;
+        label: "横向"; amount <=> root.ax;
+        adjust(v) => { root.choose(v, root.ay); }
+    }
+    PercentRow {
+        y: canvas.height + 45px; width: parent.width; height: 36px;
+        label: "纵向"; amount <=> root.ay;
+        adjust(v) => { root.choose(root.ax, v); }
+    }
+    HorizontalLayout {
+        y: canvas.height + 92px; width: parent.width; height: 40px; spacing: 10px;
+        Choice { label: "取消"; horizontal-stretch: 1; clicked => { root.cancel(); } }
+        Choice {
+            label: "确定"; selected: true; horizontal-stretch: 1;
+            clicked => { root.save(root.ax, root.ay); }
+        }
+    }
+}
+
 struct Placement { title: string, hint: string }
 struct Preset { name: string, value: color }
 
@@ -155,6 +276,10 @@ export component BackgroundSettings inherits Rectangle {
     in property <string> hex;
     in property <bool> dark;
     in property <int> mode;
+    in property <bool> has-photo;
+    in property <int> anchor-x;
+    in property <int> anchor-y;
+    callback position-photo();
     in property <string> filename;
     in property <bool> loading;
     in property <string> error;
@@ -166,12 +291,13 @@ export component BackgroundSettings inherits Rectangle {
     callback reset();
     private property <string> hint;
     private property <[Placement]> modes: [
-        {title: "等比填充", hint: "保持比例铺满侧栏，超出部分居中裁切"},
+        {title: "等比填充", hint: "保持比例铺满侧栏，按锚点裁掉超出部分"},
         {title: "等比适应", hint: "等比缩放，显示整张图，留白处使用底色"},
         {title: "仅缩小", hint: "大图等比缩小，小图保持原尺寸，空白用底色补齐"},
         {title: "拉伸", hint: "宽高分别缩放到铺满侧栏，图片可能变形"},
-        {title: "居中", hint: "按原尺寸居中，超出部分裁切，空白用底色补齐"},
+        {title: "原始大小", hint: "保留原尺寸，按锚点裁切或留出底色"},
         {title: "平铺", hint: "从左上角开始，按原尺寸重复排列图片"},
+        {title: "按宽度", hint: "等比适应侧栏宽度，侧栏越高，长图显示越多"},
     ];
     private property <[Preset]> presets: [
         {name: "默认灰", value: #deddd7}, {name: "白色", value: #ffffff},
@@ -216,7 +342,7 @@ export component BackgroundSettings inherits Rectangle {
                 }
             }
             if root.photo: Tap {
-                x: 0px; y: 51px; width: parent.width; height: 43px;
+                x: 0px; y: 46px; width: parent.width; height: 42px;
                 label: root.filename == "" ? "选择图片" : "更换图片";
                 border-radius: 8px; border-width: 1px; border-color: self.focused ? #7d5a0e : #dcd7cd;
                 background: self.hovered ? #fff3cf : #fffdf9;
@@ -229,17 +355,45 @@ export component BackgroundSettings inherits Rectangle {
                 }
             }
             if root.photo: Rectangle {
-                x: 0px; y: 106px; width: parent.width; height: 96px;
+                x: 0px; y: 96px; width: parent.width; height: 128px;
+                private property <length> cell-width: (self.width - 12px) / 3;
                 for option[index] in root.modes: Choice {
-                    width: (parent.width - 12px) / 3; height: 44px;
-                    x: Math.mod(index, 3) * (self.width + 6px); y: index < 3 ? 0px : 51px;
+                    width: parent.cell-width; height: 38px;
+                    x: Math.mod(index, 3) * (self.width + 6px); y: floor(index / 3) * 45px;
                     label: option.title; selected: root.mode == index;
                     clicked => { root.mode-changed(index); }
                     changed hovered => { root.hint = self.hovered ? option.hint : ""; }
                 }
+                Tap {
+                    x: parent.cell-width + 6px; y: 90px; width: parent.width - self.x; height: 38px;
+                    label: "图片锚点";
+                    private property <bool> available: root.has-photo && !root.loading && root.mode != 3 && root.mode != 5;
+                    accessible-enabled: self.available;
+                    opacity: self.available ? 1 : 0.55;
+                    border-radius: 8px; border-width: 1px; border-color: self.focused ? #7d5a0e : #dcd7cd;
+                    background: self.available && self.hovered ? #fff3cf : #fffdf9;
+                    clicked => { if self.available { root.position-photo(); } }
+                    changed hovered => {
+                        root.hint = !self.hovered ? "" : !root.has-photo ? "请先选择图片"
+                            : !self.available ? "拉伸和平铺时不使用锚点"
+                            : "在原图上点选需要保留的位置，长图建议选「按宽度」";
+                    }
+                    Text {
+                        x: 12px; height: parent.height; text: parent.label; font-size: 13px;
+                        vertical-alignment: center; color: #2a2720;
+                    }
+                    Text {
+                        x: 74px; width: parent.width - 105px; height: parent.height;
+                        text: !parent.available ? "" : root.anchor-x != 50 ? root.anchor-x + "% · " + root.anchor-y + "%"
+                            : root.anchor-y == 0 ? "顶部" : root.anchor-y == 50 ? "居中"
+                            : root.anchor-y == 100 ? "底部" : root.anchor-y + "%";
+                        color: #746750; font-size: 12px; horizontal-alignment: right; vertical-alignment: center;
+                    }
+                    Symbol { x: parent.width - 24px; y: 12px; glyph: Glyph.right; size: 14px; }
+                }
             }
-            if root.photo && root.hint != "": Rectangle {
-                x: 0px; y: 206px; width: parent.width; height: 24px;
+            if root.photo && root.hint != "" && root.error == "": Rectangle {
+                x: 0px; y: 299px; width: parent.width; height: 23px;
                 border-radius: 5px; background: #302f2c;
                 Text {
                     text: root.hint; font-size: 11px; color: white;

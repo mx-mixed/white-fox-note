@@ -1,4 +1,4 @@
-import { BackgroundSettings, BackgroundColorEditor, Wallpaper } from "background.slint";
+import { BackgroundSettings, BackgroundColorEditor, AnchorEditor, Wallpaper } from "background.slint";
 import { Tap, Glyph, Symbol } from "shared.slint";
 import { AlarmButtonRow, ControlRow, ActionDetails, TaskRow, StatusOption, CronRow, TaskForm } from "task-model.slint";
 export { AlarmButtonRow, ControlRow, ActionDetails, TaskRow, StatusOption, CronRow, TaskForm }
@@ -369,6 +369,8 @@ export component Sidebar inherits Window {
     in property <bool> wallpaper-dark;
     in property <image> wallpaper;
     in property <int> wallpaper-fit;
+    in property <int> wallpaper-anchor-x: 50;
+    in property <int> wallpaper-anchor-y: 50;
     private property <bool> has-wallpaper: root.wallpaper.width > 0;
     private property <color> toolbar-ink: root.wallpaper-dark && !root.has-wallpaper ? white : #30291e;
     background: root.wallpaper-color;
@@ -434,6 +436,7 @@ export component Sidebar inherits Window {
     if root.has-wallpaper: Wallpaper {
         x: 0px; y: 0px; width: parent.width; height: max(0px, parent.height - Footer.height);
         source: root.wallpaper; mode: root.wallpaper-fit;
+        anchor-x: root.wallpaper-anchor-x; anchor-y: root.wallpaper-anchor-y;
     }
     if root.has-wallpaper: Rectangle {
         x: 0px; y: 0px; width: parent.width; height: 56px; background: #ffffffb8;
@@ -837,6 +840,13 @@ export component Panel inherits Window {
     in property <string> background-hex;
     in property <bool> background-dark;
     in property <int> background-fit;
+    in property <image> background-photo;
+    in property <int> background-anchor-x: 50;
+    in property <int> background-anchor-y: 50;
+    in-out property <bool> picking-anchor;
+    callback preview-anchor(int, int);
+    callback save-anchor(int, int);
+    callback cancel-anchor();
     in property <string> background-name;
     in property <bool> background-loading;
     in property <string> background-error;
@@ -922,7 +932,7 @@ export component Panel inherits Window {
         if !root.task-editing: Text {
             x: root.showing-background ? 49px : 16px;
             width: parent.width - (root.showing-background ? 100px : root.settings ? 68px : 178px); height: parent.height;
-            text: root.showing-background ? (root.picking-color ? "自定义颜色" : "侧栏背景")
+            text: root.showing-background ? (root.picking-anchor ? "图片锚点" : root.picking-color ? "自定义颜色" : "侧栏背景")
                 : root.settings ? "设置" : root.heading;
             color: root.header-ink;
             font-size: 19px; font-weight: 720;
@@ -939,9 +949,10 @@ export component Panel inherits Window {
         }
         if root.showing-background: ToolbarIcon {
             x: 10px; y: 14px; glyph: Glyph.back; ink: root.header-ink;
-            label: root.picking-color ? "返回侧栏背景" : "返回设置";
+            label: root.picking-color || root.picking-anchor ? "返回侧栏背景" : "返回设置";
             clicked => {
-                if root.picking-color { root.picking-color = false; }
+                if root.picking-anchor { root.cancel-anchor(); }
+                else if root.picking-color { root.picking-color = false; }
                 else { root.background-open = false; }
             }
             hint(text) => { root.header-hint = text; }
@@ -1025,13 +1036,24 @@ export component Panel inherits Window {
         cancel => { root.picking-color = false; }
         picked(value) => { root.picking-color = false; root.background-preset(value); }
     }
-    if root.showing-background && !root.picking-color: BackgroundSettings {
+    if root.showing-background && root.picking-anchor: AnchorEditor {
+        x: 16px; y: 76px; width: parent.width - 32px; height: max(0px, parent.height - self.y - 8px);
+        photo: root.background-photo;
+        initial-x: root.background-anchor-x; initial-y: root.background-anchor-y;
+        preview(x, y) => { root.preview-anchor(x, y); }
+        save(x, y) => { root.save-anchor(x, y); }
+        cancel => { root.cancel-anchor(); }
+    }
+    if root.showing-background && !root.picking-color && !root.picking-anchor: BackgroundSettings {
         x: 16px; y: 76px; width: parent.width - 32px; height: max(0px, parent.height - self.y - 8px);
         photo: root.background-image;
         base: root.background-color-value;
         hex: root.background-hex;
         dark: root.background-dark;
         mode: root.background-fit;
+        has-photo: root.background-photo.width > 0;
+        anchor-x: root.background-anchor-x; anchor-y: root.background-anchor-y;
+        position-photo => { root.picking-anchor = true; }
         filename: root.background-name;
         loading: root.background-loading;
         error: root.background-error;

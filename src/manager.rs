@@ -211,6 +211,7 @@ impl App {
         self.panel.set_plan_open(false);
         self.selected = Some(id.into());
         self.shown_result = None;
+        self.cancel_anchor_preview();
         self.panel.set_settings(false);
         self.refresh();
         self.open_panel(anchor.map_or(PanelAnchor::Top, PanelAnchor::Label));

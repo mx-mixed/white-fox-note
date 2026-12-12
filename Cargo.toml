@@ -1,6 +1,6 @@
 [package]
 name = "white-fox-note"
-version = "0.1.22"
+version = "0.1.23"
 edition = "2024"
 rust-version = "1.95"
 description = "A Windows desktop sidebar for task labels and preset commands"

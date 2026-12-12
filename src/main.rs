@@ -326,6 +326,7 @@ impl App {
         if !self.panel_open {
             return;
         }
+        self.cancel_anchor_preview();
         self.close_label_menu();
         self.close_note();
         self.workspace.reset_panel();
