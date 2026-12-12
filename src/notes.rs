@@ -32,9 +32,14 @@ pub(crate) fn choose_program(owner: HWND) -> io::Result<Option<PathBuf>> {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Format {
-    #[default]
     Rich,
+    #[default]
     Markdown,
+}
+
+// Before the format field was introduced, notes held rich HTML.
+fn legacy_format() -> Format {
+    Format::Rich
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -50,8 +55,9 @@ enum MarkdownMode {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Document {
+    #[serde(default = "legacy_format")]
     format: Format,
-    // Preserve the previous release's body when writing the native representation.
+    // Original bodies are preserved as a backup, never edited or regenerated.
     #[serde(skip_serializing_if = "String::is_empty")]
     rich: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,11 +96,14 @@ impl Editor {
         // until the user changes the note. The original RTF/HTML remains intact.
         if document.format == Format::Rich {
             if document.rich_rtf.is_some() || !document.rich.is_empty() {
-                let rtf = document
-                    .rich_rtf
-                    .clone()
-                    .unwrap_or_else(|| rtf::legacy(&document.rich));
-                let rich = native::import_markdown(parent, &rtf)?;
+                let old_html;
+                let source = if let Some(rtf) = &document.rich_rtf {
+                    rtf
+                } else {
+                    old_html = rtf::legacy(&document.rich);
+                    &old_html
+                };
+                let rich = native::import_markdown(parent, source)?;
                 if !rich.is_empty() && rich != document.markdown {
                     if document.markdown.is_empty() {
                         document.markdown = rich;
