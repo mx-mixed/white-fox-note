@@ -137,7 +137,7 @@ impl View {
                 let state=Rc::downgrade(&controller);
                 ui.$handler(move |$($arg),*|{
                     if let (Some(panel),Some(state))=(weak.upgrade(),state.upgrade())
-                        && panel.get_md_visible() && (!$editing || !panel.get_md_read_only())
+                        && panel.get_md_visible() && (!$editing || !panel.get_read_only())
                         && let Ok(mut state)=state.try_borrow_mut(){
                         let $ctrl=&mut *state;
                         let $panel=&panel;
@@ -180,7 +180,7 @@ impl View {
         ui.on_editor_overlay_key_pressed(move |event| {
             if let (Some(ui), Some(state)) = (weak.upgrade(), state.upgrade())
                 && ui.get_md_visible()
-                && !ui.get_md_read_only()
+                && !ui.get_read_only()
                 && let Ok(mut c) = state.try_borrow_mut()
             {
                 native::preview_focused();

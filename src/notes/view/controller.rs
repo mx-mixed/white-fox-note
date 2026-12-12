@@ -1777,7 +1777,7 @@ impl Controller {
         // hover tooltip (web-editor style): URL for links/images, hint for
         // footnote refs and task checkboxes
         let tip = if interactive {
-            self.hover_tip_at(cx, cy, ui.get_md_read_only())
+            self.hover_tip_at(cx, cy, ui.get_read_only())
         } else {
             String::new()
         };
@@ -2064,22 +2064,7 @@ impl Controller {
     pub fn press_at_mods(&mut self, cx: f32, cy: f32, ctrl: bool, shift: bool, ui: &AppWindow) {
         self.ctx_dismiss(ui);
         let now = std::time::Instant::now();
-        // Only a checklist marker is interactive in a note outside editing.
-        // An item in the trash must not be changed.
-        if !shift
-            && !ctrl
-            && !ui.get_read_only()
-            && let Some(off) = self.task_checkbox_hit(cx, cy)
-        {
-            self.ed.sel = Selection::caret(off);
-            self.ed.toggle_task_check();
-            self.reproject(ui);
-            if !ui.get_md_read_only() {
-                ui.invoke_editor_focus();
-            }
-            return;
-        }
-        if ui.get_md_read_only() {
+        if ui.get_read_only() {
             if let Some(off) = self.hit_at(cx, cy) {
                 if let Some(target) = self.ed.footnote_def_target(off) {
                     self.ed.sel = Selection::caret(target);
@@ -2088,6 +2073,16 @@ impl Controller {
                     ui.invoke_editor_open_link(url.into());
                 }
             }
+            return;
+        }
+        if !shift
+            && !ctrl
+            && let Some(off) = self.task_checkbox_hit(cx, cy)
+        {
+            self.ed.sel = Selection::caret(off);
+            self.ed.toggle_task_check();
+            self.reproject(ui);
+            ui.invoke_editor_focus();
             return;
         }
         let click_count = match self.last_press {
@@ -2104,7 +2099,7 @@ impl Controller {
 
         // grabbing an image's bottom-right handle starts a resize drag
         // (applied once on release, one undo step)
-        if !shift && !ctrl && click_count == 1 && !ui.get_md_read_only() {
+        if !shift && !ctrl && click_count == 1 {
             if let Some((cr, bw, bh)) = self.image_handle_at(cx, cy) {
                 self.ed.sel = Selection::range(cr.start, cr.end);
                 self.img_resize = Some((cr, bw, bh, cx, cy));
@@ -2115,7 +2110,7 @@ impl Controller {
         }
         // clicking a rendered image selects the whole image construct
         // (web-editor behavior: Delete/Backspace then removes it)
-        if !shift && !ctrl && click_count == 1 && !ui.get_md_read_only() {
+        if !shift && !ctrl && click_count == 1 {
             if let Some(cr) = self.image_construct_at(cx, cy) {
                 self.ed.sel = Selection::range(cr.start, cr.end);
                 // arm drag-to-move of the image construct, like text selections
@@ -2129,7 +2124,7 @@ impl Controller {
         }
         // pressing on a table's internal column border starts a column-resize
         // drag (applied once on release, one undo step)
-        if !shift && !ctrl && click_count == 1 && !ui.get_md_read_only() {
+        if !shift && !ctrl && click_count == 1 {
             if let Some((bi, ci, bx)) = self.table_border_at(cx, cy) {
                 self.col_resize = Some((bi, ci, cx, bx));
                 let off = self

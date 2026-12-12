@@ -74,7 +74,9 @@ pub struct Editor {
     preview: Option<view::View>,
     document: Document,
     path: PathBuf,
-    editing: bool,
+    // Compact notes always use the editable projection. Only the expanded
+    // toolbar exposes the stored source / view / split preference.
+    expanded: bool,
     layout: Option<[i32; 4]>,
     preview_dirty: bool,
     modified_at: Option<Instant>,
@@ -82,7 +84,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn open(id: String, directory: &Path, parent: HWND, editing: bool) -> io::Result<Self> {
+    pub fn open(id: String, directory: &Path, parent: HWND, expanded: bool) -> io::Result<Self> {
         let path = directory
             .join("notes")
             .join(asset_key(id.as_bytes()))
@@ -122,7 +124,7 @@ impl Editor {
             preview: None,
             document,
             path,
-            editing,
+            expanded,
             layout: None,
             preview_dirty: true,
             modified_at: None,
@@ -130,10 +132,9 @@ impl Editor {
         };
         editor.control.load_rtf(&rtf::document(""))?;
         editor.control.set_text(&editor.document.markdown);
-        editor.control.read_only(!editing);
         editor.control.clear_history();
         editor.update();
-        if editing {
+        if expanded {
             editor.focus();
         }
         Ok(editor)
@@ -144,20 +145,19 @@ impl Editor {
     }
 
     fn mode(&self) -> MarkdownMode {
-        if self.editing {
+        if self.expanded {
             self.document.markdown_mode
         } else {
             MarkdownMode::View
         }
     }
 
-    fn is_editing_preview(&self) -> bool {
-        self.editing
-            && match self.mode() {
-                MarkdownMode::Edit => false,
-                MarkdownMode::View => true,
-                MarkdownMode::Split => !self.control.was_focused_last(),
-            }
+    fn preview_active(&self) -> bool {
+        match self.mode() {
+            MarkdownMode::Edit => false,
+            MarkdownMode::View => true,
+            MarkdownMode::Split => !self.control.was_focused_last(),
+        }
     }
 
     pub fn update(&mut self) {
@@ -177,7 +177,7 @@ impl Editor {
             .as_ref()
             .and_then(slint::Weak::upgrade)
             .map(|ui| ui.get_note_body_top() as i32)
-            .unwrap_or(if self.editing { 144 } else { 76 });
+            .unwrap_or(if self.expanded { 144 } else { 76 });
         let top = desktop::scale(self.parent, body_top);
         let bottom = desktop::scale(self.parent, 35);
         let left = origin.x + inset;
@@ -208,43 +208,43 @@ impl Editor {
     pub fn bind(&mut self, panel: &crate::Panel) {
         use slint::ComponentHandle;
         self.panel = Some(panel.as_weak());
+        self.control.read_only(panel.get_read_only());
         self.prepare_preview();
-        if self.is_editing_preview() {
+        if !panel.get_read_only() && self.preview_active() {
             self.focus();
         }
     }
 
     pub fn focus(&self) {
-        if self.is_editing_preview() {
+        if self.preview_active() {
             if let Some(preview) = &self.preview {
                 preview.focus();
             }
-        } else if self.editing {
+        } else if self.expanded {
             self.control.focus();
         }
     }
 
-    pub fn set_editing(&mut self, editing: bool) -> io::Result<()> {
-        if self.editing == editing {
+    pub fn set_expanded(&mut self, expanded: bool) -> io::Result<()> {
+        if self.expanded == expanded {
             return Ok(());
         }
         self.save()?;
-        self.editing = editing;
-        if !editing && let Some(view) = &self.preview {
+        if self.preview_active() {
+            self.select_source_from_preview();
+        }
+        self.expanded = expanded;
+        if let Some(view) = &self.preview {
             view.close_popups();
         }
         self.preview_dirty = true;
-        self.control.read_only(!editing);
         self.prepare_preview();
         self.update();
-        if editing {
-            self.focus();
-        }
         Ok(())
     }
 
     pub fn action(&mut self, action: &str) -> io::Result<()> {
-        if !self.editing {
+        if !self.expanded {
             return Ok(());
         }
         match action {
@@ -254,7 +254,7 @@ impl Editor {
             _ => {}
         }
         self.observe()?;
-        let from_preview = self.is_editing_preview();
+        let from_preview = self.preview_active();
         if from_preview {
             self.select_source_from_preview();
         }
@@ -299,11 +299,11 @@ impl Editor {
     }
 
     pub fn insert_web_link(&mut self, input: &str) -> io::Result<()> {
-        if !self.editing {
+        if !self.expanded {
             return Ok(());
         }
         self.observe()?;
-        let from_preview = self.is_editing_preview();
+        let from_preview = self.preview_active();
         if from_preview {
             self.select_source_from_preview();
         }
@@ -395,7 +395,7 @@ impl Editor {
         if let Some(target) = link {
             self.open_link(&target)?;
         }
-        if self.editing && self.control.take_paste() {
+        if self.expanded && self.control.take_paste() {
             if let Some(bytes) = clipboard_png(self.parent)? {
                 self.insert_image(&bytes)?;
             } else {
@@ -412,7 +412,7 @@ impl Editor {
         }
         if self
             .modified_at
-            .is_some_and(|time| !self.editing || time.elapsed() >= AUTOSAVE_DELAY)
+            .is_some_and(|time| time.elapsed() >= AUTOSAVE_DELAY)
         {
             self.save()?;
         }
@@ -447,7 +447,7 @@ impl Editor {
     }
 
     fn observe(&mut self) -> io::Result<()> {
-        if self.editing && self.control.take_modified() {
+        if self.expanded && self.control.take_modified() {
             self.note_changed();
         }
         if self.mode() != MarkdownMode::Edit
@@ -462,15 +462,7 @@ impl Editor {
                     cpMin: markdown_tools::count(&old[..range.start]),
                     cpMax: markdown_tools::count(&old[..range.end]),
                 });
-                // In reading mode only a checklist click can dirty the model.
-                // The hidden source is still read-only for ordinary user input.
-                if !self.editing {
-                    self.control.read_only(false);
-                }
                 self.control.replace_text(text);
-                if !self.editing {
-                    self.control.read_only(true);
-                }
                 self.control.scroll_to(scroll);
                 self.control.take_modified();
                 self.modified_at = Some(Instant::now());
@@ -492,7 +484,7 @@ impl Editor {
             return Ok(());
         }
         self.save()?;
-        if self.is_editing_preview() {
+        if self.preview_active() {
             self.select_source_from_preview();
         }
         if mode == MarkdownMode::Edit
@@ -881,7 +873,7 @@ mod tests {
         let ui = crate::Panel::new().unwrap();
         ui.window().set_size(slint::PhysicalSize::new(368, 615));
         ui.set_note(true);
-        ui.set_editing(editor.editing);
+        ui.set_editing(editor.expanded);
         editor.bind(&ui);
         ui
     }
@@ -894,6 +886,15 @@ mod tests {
 
     #[test]
     fn slint_input_method_commits_only_confirmed_chinese_and_paints_the_body() {
+        check_slint_input(true);
+    }
+
+    #[test]
+    fn compact_notes_accept_chinese_without_opening_the_toolbar() {
+        check_slint_input(false);
+    }
+
+    fn check_slint_input(expanded: bool) {
         use i_slint_core::input::{InternalKeyEvent, KeyEventType};
         use slint::{
             ComponentHandle,
@@ -913,13 +914,18 @@ mod tests {
         slint::platform::set_platform(Box::new(Canvas(canvas.clone()))).unwrap();
         let host = Host::new();
         let dir = tempfile::tempdir().unwrap();
-        let mut editor = Editor::open("input".into(), dir.path(), host.0, true).unwrap();
+        let mut editor = Editor::open("input".into(), dir.path(), host.0, expanded).unwrap();
         let ui = bind_panel(&mut editor);
         ui.show().unwrap();
         ui.window().set_size(slint::PhysicalSize::new(368, 615));
         ui.window()
             .dispatch_event(WindowEvent::WindowActiveChanged(true));
-        editor.action("md-view").unwrap();
+        if expanded {
+            editor.action("md-view").unwrap();
+        } else {
+            assert!(ui.get_md_visible() && !ui.get_editing());
+            assert_eq!(ui.get_note_body_top(), 76.);
+        }
         let draw = || {
             let size = ui.window().size();
             let mut pixels = vec![slint::Rgb8Pixel::default(); (size.width * size.height) as usize];
@@ -1059,7 +1065,40 @@ mod tests {
     }
 
     #[test]
-    fn viewing_allows_only_checkbox_toggles_and_saves_them_unless_trashed() {
+    fn compact_edits_survive_toolbar_toggles_and_reopening() {
+        let host = Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("quick".into(), dir.path(), host.0, false).unwrap();
+        let ui = bind_panel(&mut editor);
+        key(&ui, "甲乙");
+        editor.poll().unwrap();
+        assert_eq!(editor.control.text(), "甲乙");
+        assert!(editor.modified_at.is_some());
+        editor.modified_at = Some(Instant::now() - AUTOSAVE_DELAY);
+        editor.poll().unwrap();
+        let saved: Document = config::read_json(&editor.path).unwrap();
+        assert_eq!(saved.markdown, "甲乙");
+        key(
+            &ui,
+            &slint::SharedString::from(slint::platform::Key::LeftArrow),
+        );
+        editor.set_expanded(true).unwrap();
+        ui.set_editing(true);
+        assert!(!ui.get_md_visible());
+        editor.control.replace_text("中");
+        editor.set_expanded(false).unwrap();
+        ui.set_editing(false);
+        assert_eq!(ui.get_document(), "甲中乙");
+        key(&ui, "文");
+        editor.save().unwrap();
+        drop(editor);
+        let restored = Editor::open("quick".into(), dir.path(), host.0, false).unwrap();
+        assert_eq!(restored.document.markdown, "甲中文乙");
+        assert_eq!(restored.document.markdown_mode, MarkdownMode::Edit);
+    }
+
+    #[test]
+    fn compact_notes_toggle_checkboxes_and_trash_rejects_all_edits() {
         let host = Host::new();
         let directory = tempfile::tempdir().unwrap();
         let mut editor = Editor::open("box".into(), directory.path(), host.0, true).unwrap();
@@ -1071,22 +1110,25 @@ mod tests {
         ui.invoke_editor_content_released(x, y);
         editor.save().unwrap();
         assert_eq!(editor.document.markdown, "- [x] 清单");
-        editor.set_editing(false).unwrap();
+        editor.set_expanded(false).unwrap();
         ui.set_editing(false);
         ui.invoke_editor_content_pressed(x, y, false, false);
-        ui.invoke_editor_overlay_edited("改动".into());
-        key(&ui, "x");
+        editor.poll().unwrap();
+        editor.modified_at = Some(Instant::now() - AUTOSAVE_DELAY);
         editor.poll().unwrap();
         assert_eq!(ui.get_document(), "- [ ] 清单");
         let saved: Document = config::read_json(&editor.path).unwrap();
         assert_eq!(saved.markdown, "- [ ] 清单");
         ui.set_read_only(true);
         ui.invoke_editor_content_pressed(x, y, false, false);
+        ui.invoke_editor_overlay_edited("改动".into());
+        key(&ui, "x");
+        ui.invoke_editor_action("undo".into());
         editor.save().unwrap();
         assert_eq!(ui.get_document(), "- [ ] 清单");
         ui.set_read_only(false);
         ui.invoke_editor_content_pressed(x, y, false, false);
-        editor.set_editing(true).unwrap();
+        editor.set_expanded(true).unwrap();
         ui.set_editing(true);
         editor.action("md-edit").unwrap();
         assert_eq!(editor.control.text(), "- [x] 清单");
@@ -1109,7 +1151,7 @@ mod tests {
         let ui = bind_panel(&mut viewer);
         ui.show().unwrap();
         ui.window().set_size(slint::PhysicalSize::new(368, 515));
-        assert!(!ui.get_editing() && ui.get_md_read_only());
+        assert!(!ui.get_editing() && !ui.get_read_only());
         let (x, y) = viewer.preview.as_ref().unwrap().checkbox_point().unwrap();
         crate::tests::click(ui.window(), 12. + x, ui.get_note_body_top() + y);
         viewer.save().unwrap();

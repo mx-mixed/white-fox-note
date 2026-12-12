@@ -196,7 +196,9 @@ impl App {
         self.refresh();
         self.open_panel(anchor.map_or(PanelAnchor::Top, PanelAnchor::Label));
         self.sync_editor_fields();
-        if edit && !self.panel_handle.is_null() {
+        if (edit || (self.note.is_some() && !self.panel.get_read_only()))
+            && !self.panel_handle.is_null()
+        {
             desktop::foreground(self.panel_handle);
             if let Some(note) = &self.note {
                 note.focus();
@@ -589,7 +591,7 @@ impl App {
         }
         if editing != self.workspace.editing {
             if let Some(note) = &mut self.note
-                && let Err(error) = note.set_editing(editing)
+                && let Err(error) = note.set_expanded(editing)
             {
                 self.panel.set_note_error(error.to_string().into());
                 return;
@@ -604,7 +606,7 @@ impl App {
             self.refresh();
             self.tick();
         }
-        if editing {
+        if editing || self.note.is_some() {
             desktop::foreground(self.panel_handle);
             if let Some(note) = &self.note {
                 note.focus();

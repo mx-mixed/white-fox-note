@@ -659,7 +659,6 @@ component ColorPicker inherits HorizontalLayout {
 
 export component Panel inherits Window {
     out property <bool> md-visible: root.note && (!root.editing || root.markdown-mode != 0);
-    out property <bool> md-read-only: !root.editing || root.read-only;
     out property <length> note-body-top: root.editing ? 144px : 76px;
     private property <length> md-top: root.editing && root.markdown-mode == 2
         ? (root.note-body-top + root.height - 35px) / 2 + 4px : root.note-body-top;
@@ -761,7 +760,9 @@ export component Panel inherits Window {
         }
         if !root.settings: ToolbarIcon {
             x: parent.width - 118px; y: 14px;
-            glyph: Glyph.edit; ink: root.header-ink; label: root.editing ? "退出编辑" : "编辑";
+            glyph: Glyph.edit; ink: root.header-ink;
+            label: root.note ? (root.editing ? "收起编辑工具" : "展开编辑工具")
+                             : (root.editing ? "退出编辑" : "编辑");
             active: root.editing; enabled: !root.read-only; clicked => { root.toggle-edit(); }
             hint(text) => { root.header-hint = text; }
         }
@@ -1118,7 +1119,7 @@ export component Panel inherits Window {
 
     editor := MarkdownEditor {
         visible: root.md-visible;
-        read-only: root.md-read-only;
+        read-only: root.read-only;
         x: 12px; y: root.md-top;
         width: max(0px,root.width - 24px);
         height: max(0px,root.height - root.md-top - 35px);
