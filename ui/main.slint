@@ -863,7 +863,7 @@ export component Panel inherits Window {
     in property <bool> editing;
     in property <bool> pinned;
     in property <string> note-error;
-    in property <string> note-title;
+    in-out property <string> note-title;
     in property <int> markdown-mode;
     in property <bool> note-link-entry;
     in property <int> palette;
@@ -964,10 +964,11 @@ export component Panel inherits Window {
             name := TextInput {
                 x: 3px; width: parent.width - 6px; height: parent.height;
                 accessible-label: "标签名称"; single-line: true; vertical-alignment: center;
-                text: root.note-title; color: self.has-focus ? #262625 : root.header-ink;
+                text <=> root.note-title;
+                color: self.has-focus ? #262625 : root.header-ink;
                 font-size: 17px; font-weight: 650;
                 edited => { root.note-edit-title(self.text); }
-                changed has-focus => { if !self.has-focus { self.text = root.note-title; } }
+                changed has-focus => { if !self.has-focus { self.text = root.heading; } }
             }
         }
         if root.task-detail: ToolbarIcon {
@@ -1356,9 +1357,11 @@ export component Panel inherits Window {
         HorizontalLayout {
             height: 29px; spacing: 3px;
             LineEdit {
-                height: 29px; horizontal-stretch: 1; text: root.note-title;
+                height: 29px; horizontal-stretch: 1;
+                text <=> root.note-title;
                 placeholder-text: "标签名";
                 edited(text) => { root.note-edit-title(text); }
+                changed has-focus => { if !self.has-focus { self.text = root.heading; } }
             }
             NoteTool { width: 32px; glyph: Glyph.source; active: root.markdown-mode == 0;
                 label: "源码编辑"; clicked => { root.note-action("md-edit"); }

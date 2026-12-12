@@ -16,6 +16,7 @@ mod tray;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use config::{Config, Preferences, Status, Task};
 use desktop::{Bar, ClickAway, PanelAnchor};
+use slint::winit_030::winit::platform::windows::WindowAttributesExtWindows;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
@@ -315,6 +316,8 @@ impl App {
         self.panel_anchor = anchor;
         if !self.panel_open {
             self.panel_open = self.panel.show().is_ok();
+        } else {
+            self.sync_panel_owner();
         }
         if self.panel_open {
             self.sidebar.set_settings_open(self.panel.get_settings());
@@ -913,6 +916,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
+        // All top-level surfaces belong to the tray app, including after Explorer restarts.
+        .with_winit_window_attributes_hook(|attrs| attrs.with_skip_taskbar(true))
         .select()?;
     let sidebar = Sidebar::new()?;
     let panel = Panel::new()?;
@@ -1696,6 +1701,51 @@ mod tests {
         app.toggle_edit();
         app.toggle_edit();
         assert!(!app.panel.get_editing() && app.panel.get_pinned());
+    }
+
+    #[test]
+    fn consecutive_labels_start_with_their_own_title_in_the_reused_editor() {
+        use config::LabelKind;
+        use slint::platform::{Key, WindowEvent};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("labels.json");
+        let settings = serde_json::json!({"labels":[]});
+        fs::write(&path, settings.to_string()).unwrap();
+        let app = test_app(directory.path(), settings);
+        let panel = app.panel.clone_strong();
+        panel.on_note_edit_title(|text| with_app(|app| app.note_edit_title(text.as_str())));
+        APP.set(Some(app));
+        let window = panel.window();
+        let type_key = |text: slint::SharedString| {
+            window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        for (kind, y, initial) in [
+            (LabelKind::Note, 88., "新建记事本"),
+            (LabelKind::Task, 26., "新建任务"),
+        ] {
+            for suffix in ["甲", "乙"] {
+                with_app(|app| app.add_label(kind));
+                window.set_size(slint::PhysicalSize::new(368, 515));
+                assert_eq!(panel.get_heading(), initial);
+                click(window, 60., y);
+                type_key(Key::End.into());
+                type_key(suffix.into());
+                assert_eq!(panel.get_heading().as_str(), format!("{initial}{suffix}"));
+            }
+        }
+        APP.set(None);
+        let saved = Config::load(&path).unwrap();
+        let titles: Vec<_> = saved
+            .labels
+            .iter()
+            .map(|label| label.title.as_str())
+            .collect();
+        assert_eq!(
+            titles,
+            ["新建记事本甲", "新建记事本乙", "新建任务甲", "新建任务乙"]
+        );
     }
 
     #[test]

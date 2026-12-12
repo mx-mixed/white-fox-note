@@ -214,8 +214,8 @@ impl App {
         self.cancel_anchor_preview();
         self.panel.set_settings(false);
         self.refresh();
-        self.open_panel(anchor.map_or(PanelAnchor::Top, PanelAnchor::Label));
         self.sync_editor_fields();
+        self.open_panel(anchor.map_or(PanelAnchor::Top, PanelAnchor::Label));
         if (edit || (self.note.is_some() && !self.panel.get_read_only()))
             && !self.panel_handle.is_null()
         {
@@ -760,9 +760,6 @@ impl App {
             && title.chars().count() <= 120
         {
             let result = self.edit_label_property(&id, "title", json!(title));
-            if result.is_ok() {
-                self.panel.set_note_title(title.into());
-            }
             self.note_result(result);
         }
     }

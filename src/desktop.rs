@@ -41,16 +41,48 @@ pub fn hwnd(window: &slint::Window) -> Option<HWND> {
     }
 }
 
+fn tool_style(style: u32) -> u32 {
+    (style & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW
+}
+
+unsafe extern "system" fn tool_window_proc(
+    handle: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // winit rewrites the extended styles when hiding and showing an existing HWND.
+    if message == WM_STYLECHANGING && wparam as i32 == GWL_EXSTYLE {
+        let styles = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+        styles.styleNew = tool_style(styles.styleNew);
+    } else if message == WM_NCDESTROY {
+        unsafe { RemoveWindowSubclass(handle, Some(tool_window_proc), id) };
+    }
+    unsafe { DefSubclassProc(handle, message, wparam, lparam) }
+}
+
 pub fn tool_window(handle: HWND, owner: HWND) {
     unsafe {
-        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
-        SetWindowLongPtrW(
-            handle,
-            GWL_EXSTYLE,
-            (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize,
-        );
-        if !owner.is_null() {
+        let style = GetWindowLongW(handle, GWL_EXSTYLE) as u32;
+        let desired = tool_style(style);
+        // Slint can defer HWND creation until after show(). The shell removes an
+        // existing taskbar button only while the original style is still active.
+        let restore = style != desired && IsWindowVisible(handle) != 0;
+        let active = restore && GetForegroundWindow() == handle;
+        if restore {
+            ShowWindow(handle, SW_HIDE);
+        }
+        SetWindowSubclass(handle, Some(tool_window_proc), 1, 0);
+        if style != desired {
+            SetWindowLongW(handle, GWL_EXSTYLE, desired as i32);
+        }
+        if !owner.is_null() && GetWindow(handle, GW_OWNER) != owner {
             SetWindowLongPtrW(handle, GWLP_HWNDPARENT, owner as isize);
+        }
+        if restore {
+            ShowWindow(handle, if active { SW_SHOW } else { SW_SHOWNOACTIVATE });
         }
     }
 }
@@ -279,6 +311,37 @@ pub fn clip_menu(handle: HWND, face: RECT, radius: i32) -> bool {
 pub fn detach_window(handle: HWND) {
     if !handle.is_null() {
         unsafe { SetWindowLongPtrW(handle, GWLP_HWNDPARENT, 0) };
+    }
+}
+
+#[test]
+fn tool_window_keeps_taskbar_exclusion_when_the_backend_reapplies_styles() {
+    unsafe {
+        let handle = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            wide("STATIC").as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!handle.is_null());
+        tool_window(handle, null_mut());
+        let replacement = WS_EX_APPWINDOW | WS_EX_NOACTIVATE;
+        SetWindowLongW(handle, GWL_EXSTYLE, replacement as i32);
+        let style = GetWindowLongW(handle, GWL_EXSTYLE) as u32;
+        let visible = IsWindowVisible(handle);
+        DestroyWindow(handle);
+        assert_eq!(visible, 0);
+        assert_eq!(style & WS_EX_APPWINDOW, 0);
+        assert_ne!(style & WS_EX_TOOLWINDOW, 0);
+        assert_ne!(style & WS_EX_NOACTIVATE, 0);
     }
 }
 
