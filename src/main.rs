@@ -4,7 +4,6 @@ mod alarm;
 mod background;
 mod config;
 mod desktop;
-mod engine;
 mod labels;
 mod manager;
 mod notes;
@@ -16,7 +15,6 @@ mod tray;
 use chrono::{DateTime, Local, TimeZone, Utc};
 use config::{Config, Preferences, Status, Task};
 use desktop::{Bar, ClickAway, PanelAnchor};
-use engine::Engine;
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use std::{
     cell::RefCell,
@@ -64,7 +62,6 @@ struct App {
     panel_handle: HWND,
     click_away: Option<ClickAway>,
     bar: Option<Bar>,
-    engine: Engine,
     workspace: manager::Workspace,
     note: Option<notes::Editor>,
     tray: Option<tray::Tray>,
@@ -72,6 +69,7 @@ struct App {
 
 impl App {
     fn dismiss_outside_click(&mut self) {
+        self.check_label_menu();
         let dismissed = self
             .click_away
             .as_ref()
@@ -162,11 +160,8 @@ impl App {
         }) {
             let _ = bar.position_panel(handle, self.panel_anchor, panel_height);
         }
-        self.panel.set_desktop_hint(
-            self.engine
-                .update(&self.directory, bar.device(), !auto_hide)
-                .into(),
-        );
+        self.panel
+            .set_desktop_hint(bar.work_area_hint(auto_hide).into());
         if hidden && self.panel_open && !self.workspace.panel_pinned() {
             self.close_panel();
         }
@@ -329,6 +324,7 @@ impl App {
         if !self.panel_open {
             return;
         }
+        self.close_label_menu();
         self.close_note();
         self.workspace.reset_panel();
         self.click_away.take();
@@ -930,6 +926,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     sidebar.on_open_label(|id, anchor| with_app(|app| app.open_label(&id, anchor)));
     sidebar.on_request_delete(|id| with_app(|app| app.request_delete(id.as_str())));
     sidebar.on_label_press(|id, x, y, width| with_app(|app| app.label_press(&id, x, y, width)));
+    sidebar.on_label_menu(|id, center| with_app(|app| app.label_menu(&id, center)));
     sidebar.on_label_pointer(|id, event| with_app(|app| app.label_pointer(&id, event)));
     sidebar.on_change_page(|page| with_app(|app| app.select_page(page)));
     sidebar.on_toggle_hidden(|| with_app(App::toggle_hidden_labels));
@@ -1033,7 +1030,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         panel_handle: null_mut(),
         click_away: None,
         bar: None,
-        engine: Engine::new(),
         workspace: manager::Workspace::default(),
         note: None,
         tray: None,
@@ -1050,6 +1046,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     timer.stop();
     // Release the AppBar while its HWND still exists.
     with_app(|app| {
+        app.close_label_menu();
         app.close_note();
         app.tray.take();
         app.bar.take();
@@ -1098,7 +1095,6 @@ mod tests {
             panel_handle: null_mut(),
             click_away: None,
             bar: None,
-            engine: Engine::new(),
             workspace: manager::Workspace::default(),
             note: None,
             tray: None,

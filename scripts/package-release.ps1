@@ -78,7 +78,6 @@ try {
     $included = @{}
     try {
         $writer.WriteLine("White Fox Note $version third-party notices")
-        $writer.WriteLine('DisplayWeave uses MIT. See DisplayWeave-LICENSE.txt.')
         $writer.WriteLine("Slint attribution: https://github.com/mx-mixed/white-fox-note/releases/tag/$version")
         $markdownSource = 'https://github.com/Don-Moahskarton/slint/tree/32bcdbda27a429851e3730f1e20a0b20b1dac48f'
         $writer.WriteLine("MarkdownEditor widget and controller ($markdownSource/ui-libraries/markdown)")
@@ -138,7 +137,7 @@ try {
         Copy-Item -Destination $rustLicenseDirectory
 
     $zip = Join-Path $distribution "white-fox-note-$version-windows-x64.zip"
-    $contents = @($exe, $projectLicense, '.\engine\DisplayWeave-LICENSE.txt', $notices, $rustNotices)
+    $contents = @($exe, $projectLicense, $notices, $rustNotices)
     Compress-Archive -LiteralPath $contents -DestinationPath $zip -CompressionLevel Optimal -Force
     Get-FileHash -LiteralPath $zip -Algorithm SHA256
 } finally {

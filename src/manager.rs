@@ -1,10 +1,11 @@
+mod label_menu;
 mod task_editor;
 
 use crate::{
     App, LabelPreview, Status,
     config::{Config, LabelColor, LabelKind},
     desktop::{self, PanelAnchor},
-    labels::{Hidden, Page},
+    labels::Page,
     model,
     notes::Editor,
     tray::{Menu, Tray},
@@ -37,6 +38,7 @@ pub struct Workspace {
     label_drag_timer: Timer,
     armed_label: Option<String>,
     panel_drag: Option<(POINT, RECT)>,
+    label_menu: Option<label_menu::OpenMenu>,
 }
 
 struct LabelDrag {
@@ -79,7 +81,14 @@ fn label_preview(
     let preview = LabelPreview::new().ok()?;
     preview.set_label_data(row);
     preview.set_blink(blink);
-    let window = preview.window();
+    snapshot_layer(preview.window(), scale, bounds)
+}
+
+fn snapshot_layer(
+    window: &slint::Window,
+    scale: f32,
+    bounds: RECT,
+) -> Option<desktop::LayeredWindow> {
     window.dispatch_event(WindowEvent::ScaleFactorChanged {
         scale_factor: scale,
     });
@@ -106,6 +115,7 @@ impl Workspace {
 
     pub fn keep_sidebar(&self) -> bool {
         self.sidebar_pin
+            || self.label_menu.is_some()
             || self.label_drag.is_some()
             || self
                 .reveal_until
@@ -338,11 +348,6 @@ impl App {
     }
 
     pub(super) fn label_pointer(&mut self, id: &str, action: i32) {
-        if action == 2 {
-            self.cancel_label_drag();
-            self.label_menu(id);
-            return;
-        }
         if self
             .workspace
             .label_drag
@@ -489,63 +494,6 @@ impl App {
         self.sidebar.set_drag_source("".into());
         self.sidebar.set_dragging_label("".into());
         self.sidebar.set_drop_slot(-1);
-    }
-
-    fn label_menu(&mut self, id: &str) {
-        if self.config.label(id).is_none() {
-            return;
-        }
-        let Some(owner) = desktop::hwnd(self.sidebar.window()) else {
-            return;
-        };
-        let menu = Menu::new();
-        let today = Local::now().date_naive();
-        let hidden = self.prefs.labels.hidden(id, today);
-        if self.prefs.labels.trash.contains(id) {
-            menu.item(5, "还原");
-            menu.separator();
-            menu.item(6, "永久删除…");
-        } else {
-            menu.item(1, "编辑");
-            menu.item(2, if hidden { "取消隐藏" } else { "隐藏" });
-            menu.item(3, "今日隐藏");
-            menu.separator();
-            menu.item(4, "删除");
-        }
-        let choice = menu.choose(owner);
-        if let Some(watcher) = &self.click_away {
-            watcher.take_dismissal();
-        }
-        match choice {
-            1 => self.select_label(id, None, true),
-            2 if hidden => {
-                self.prefs.labels.hidden.remove(id);
-            }
-            2 => {
-                self.prefs.labels.hidden.insert(id.into(), Hidden::Always);
-            }
-            3 => {
-                self.prefs
-                    .labels
-                    .hidden
-                    .insert(id.into(), Hidden::Today(today));
-            }
-            4 => {
-                self.prefs.labels.trash.insert(id.into());
-            }
-            5 => {
-                self.prefs.labels.trash.remove(id);
-            }
-            6 => return self.request_delete(id),
-            _ => return,
-        }
-        if !self.visible_label_ids().iter().any(|key| key == id)
-            && self.selected.as_deref() == Some(id)
-        {
-            self.close_panel();
-        }
-        self.save_preferences();
-        self.refresh();
     }
 
     pub(super) fn request_delete(&mut self, id: &str) {

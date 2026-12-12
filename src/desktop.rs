@@ -1,3 +1,5 @@
+mod fit;
+
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::Cell,
@@ -231,6 +233,30 @@ pub fn foreground(handle: HWND) {
     unsafe { SetForegroundWindow(handle) };
 }
 
+// The software renderer presents an opaque client area. Keep mouse input and
+// the live menu on its rounded face, with the shadow on a click-through layer.
+pub fn clip_menu(handle: HWND, face: RECT, radius: i32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    unsafe {
+        let region = CreateRoundRectRgn(
+            face.left,
+            face.top,
+            face.right + 1,
+            face.bottom + 1,
+            2 * radius,
+            2 * radius,
+        );
+        if region.is_null() {
+            return false;
+        }
+        if SetWindowRgn(handle, region, 1) == 0 {
+            DeleteObject(region);
+            return false;
+        }
+        true
+    }
+}
+
 pub fn detach_window(handle: HWND) {
     if !handle.is_null() {
         unsafe { SetWindowLongPtrW(handle, GWLP_HWNDPARENT, 0) };
@@ -240,6 +266,8 @@ pub fn detach_window(handle: HWND) {
 thread_local! {
     static POPUP_WINDOWS: Cell<(HWND, HWND)> = const { Cell::new((null_mut(), null_mut())) };
     static DISMISS_POPUP: Cell<bool> = const { Cell::new(false) };
+    static LABEL_MENU: Cell<HWND> = const { Cell::new(null_mut()) };
+    static DISMISS_MENU: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct ClickAway(HHOOK);
@@ -260,6 +288,17 @@ impl ClickAway {
     pub fn take_dismissal(&self) -> bool {
         DISMISS_POPUP.replace(false)
     }
+
+    pub fn set_menu(&self, handle: HWND) {
+        LABEL_MENU.set(handle);
+        DISMISS_MENU.set(false);
+    }
+
+    pub fn menu_dismissed(&self) -> bool {
+        let handle = LABEL_MENU.get();
+        !handle.is_null()
+            && (DISMISS_MENU.replace(false) || unsafe { GetForegroundWindow() } != handle)
+    }
 }
 
 impl Drop for ClickAway {
@@ -271,6 +310,7 @@ impl Drop for ClickAway {
         }
         POPUP_WINDOWS.set((null_mut(), null_mut()));
         DISMISS_POPUP.set(false);
+        self.set_menu(null_mut());
     }
 }
 
@@ -285,8 +325,12 @@ unsafe extern "system" fn watch_click(code: i32, message: WPARAM, event: LPARAM)
         let (sidebar, popup) = POPUP_WINDOWS.get();
         // Sidebar actions decide whether to dismiss the current panel or replace it.
         let hit = unsafe { GetAncestor(WindowFromPoint(point), GA_ROOT) };
+        let menu = LABEL_MENU.get();
+        if !menu.is_null() && hit != menu {
+            DISMISS_MENU.set(true);
+        }
         let owned_by_popup = !hit.is_null() && unsafe { GetWindow(hit, GW_OWNER) } == popup;
-        if hit != sidebar && hit != popup && !owned_by_popup {
+        if !popup.is_null() && hit != sidebar && hit != popup && hit != menu && !owned_by_popup {
             DISMISS_POPUP.set(true);
         }
     }
@@ -350,7 +394,7 @@ pub struct Bar {
     registered: bool,
     observed: Option<([i32; 4], [i32; 4], i32, bool)>,
     bounds: RECT,
-    device: Option<String>,
+    fitter: fit::Fitter,
     visible: bool,
     edge_since: Option<Instant>,
     left_since: Option<Instant>,
@@ -372,7 +416,7 @@ impl Bar {
             registered: false,
             observed: None,
             bounds: RECT::default(),
-            device: None,
+            fitter: fit::Fitter::default(),
             visible: true,
             edge_since: None,
             left_since: None,
@@ -384,8 +428,16 @@ impl Bar {
         self.handle
     }
 
-    pub fn device(&self) -> Option<&str> {
-        self.device.as_deref()
+    pub fn work_area_hint(&self, auto_hide: bool) -> &'static str {
+        if auto_hide {
+            "自动隐藏时应用可使用整个屏幕"
+        } else if !self.registered {
+            "等待 Windows 分配侧栏空间"
+        } else if self.fitter.running() {
+            "已为侧栏预留空间，支持的无边框全屏窗口会适应右侧工作区"
+        } else {
+            "已为侧栏预留空间，未能启用无边框窗口调整"
+        }
     }
 
     pub fn update(
@@ -440,14 +492,6 @@ impl Bar {
                     }
                 }
             }
-            self.device = self.registered.then(|| {
-                let end = info
-                    .szDevice
-                    .iter()
-                    .position(|ch| *ch == 0)
-                    .unwrap_or(info.szDevice.len());
-                String::from_utf16_lossy(&info.szDevice[..end])
-            });
             self.observed = Some(observed);
             if coords(bounds) != coords(self.bounds) {
                 self.bounds = bounds;
@@ -457,6 +501,11 @@ impl Bar {
             }
         }
 
+        if self.registered {
+            let mut usable = area;
+            usable.left = usable.left.max(self.bounds.right);
+            self.fitter.update(screen, usable);
+        }
         if !auto_hide || keep_open {
             self.set_visible(true);
             self.edge_since = None;
@@ -560,7 +609,7 @@ impl Bar {
                 SHAppBarMessage(ABM_REMOVE, &mut self.appbar());
             }
             self.registered = false;
-            self.device = None;
+            self.fitter.release();
         }
     }
 }
