@@ -12,8 +12,10 @@ base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 croner = { version = "5.0", default-features = false, features = ["chrono"] }
 html5ever = "0.40"
+i-slint-markdown = { path = "vendor/md-core" }
+i-slint-core = { version = "=1.19.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
-pulldown-cmark = { version = "0.13", default-features = false }
+parley = "0.12"
 raw-window-handle = "0.6"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

@@ -278,20 +278,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_markdown_and_uses_only_local_images() {
-        let result = super::super::markdown::render(
-            "**粗体** ~~gone~~\n\n![a](note-image:abc) ![external](https://example.com/image)\n\n[link](javascript:alert)",
-        ).content;
-        assert!(
-            result.contains(r"{\b \u31895?\u20307?}") && result.contains(r"{\strike gone}"),
-            "{result}"
-        );
-        assert!(result.contains(r"{\*\whitefoximage abc 100}"));
-        assert!(
-            result.contains("external")
-                && !result.contains("https:")
-                && !result.contains("javascript:")
-        );
+    fn restricts_links_and_image_references() {
+        assert!(web_address("https://example.com/").is_some());
+        assert!(web_address("javascript:alert(1)").is_none());
+        assert!(file_attachment("note-file:../x").is_none());
+        assert!(Picture::new("../x", 100).is_none());
     }
 
     #[test]

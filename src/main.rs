@@ -1045,7 +1045,7 @@ mod tests {
     };
     use std::rc::Rc;
 
-    struct TestPlatform;
+    pub(crate) struct TestPlatform;
 
     impl Platform for TestPlatform {
         fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {

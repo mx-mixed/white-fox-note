@@ -632,10 +632,11 @@ impl App {
                 self.workspace.editing,
             );
             match result {
-                Ok(note) => {
+                Ok(mut note) => {
                     self.panel
                         .set_note_markdown(note.format() == Format::Markdown);
                     self.panel.set_markdown_mode(note.markdown_mode());
+                    note.bind(&self.panel);
                     self.note = Some(note);
                 }
                 Err(err) => self

@@ -80,6 +80,8 @@ try {
         $writer.WriteLine("White Fox Note $version third-party notices")
         $writer.WriteLine('DisplayWeave uses MIT. See DisplayWeave-LICENSE.txt.')
         $writer.WriteLine("Slint attribution: https://github.com/mx-mixed/white-fox-note/releases/tag/$version")
+        $writer.WriteLine("MarkdownEditor widget and controller")
+        $writer.WriteLine([IO.File]::ReadAllText((Join-Path $root 'vendor/MarkdownEditor-MIT.txt')))
         $runtime = $resolved | Where-Object { $_ -ne $metadata.resolve.root } |
             ForEach-Object { $packages[$_] } | Sort-Object name, version
         foreach ($package in $runtime) {
