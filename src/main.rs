@@ -1225,8 +1225,17 @@ mod tests {
         panel.on_browse_task(move |folder| target.set(if folder { "folder" } else { "program" }));
         let target = action.clone();
         panel.on_show_plan(move |open| target.set(if open { "plan" } else { "discard" }));
+        let rule = Rc::new(Cell::new(None));
+        let target = rule.clone();
+        panel.on_change_completion(move |mode, count| target.set(Some((mode, count))));
         assert_eq!(panel.get_tasks().row_data(0).unwrap().program, "python.exe");
         assert_eq!(panel.get_schedule_summary(), "每天 00:00");
+        click(window, 225., 164.);
+        assert_eq!(rule.take(), Some((3, 2)));
+        click(window, 290., 164.);
+        assert_eq!(rule.take(), Some((3, 4)));
+        click(window, 218., 124.);
+        assert_eq!(rule.take(), Some((2, 1)));
         click(window, 302., 216.);
         assert_eq!(edited.take().unwrap(), "");
         click(window, 94., 258.);
@@ -1238,12 +1247,20 @@ mod tests {
         assert_eq!(action.take(), "discard");
         app.show_plan(false);
         app.edit_task("report");
+        assert!(!panel.get_creating_task());
+        click(window, 87., 393.);
+        assert!(panel.get_task_form().complete_on_start);
+        click(window, 329., 434.);
+        assert!(!panel.get_task_form().update_status);
         click(window, 333., 169.);
         assert_eq!(action.take(), "program");
         click(window, 333., 328.);
         assert_eq!(action.take(), "folder");
         click(window, 27., 27.);
         assert_eq!(action.take(), "cancel");
+        panel.set_completion_mode(2);
+        click(window, 329., 435.);
+        assert!(!panel.get_task_form().counts);
         for height in [515, 320] {
             window.set_size(slint::PhysicalSize::new(368, height));
             click(window, 210., height as f32 - 32.);
