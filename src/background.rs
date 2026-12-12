@@ -1,0 +1,376 @@
+use crate::{App, Panel, notes, with_app};
+use image::{ImageDecoder, ImageReader};
+use serde::{Deserialize, Serialize};
+use slint::{Color, Image, Rgba8Pixel, SharedPixelBuffer};
+use std::{
+    fs::File,
+    io::{self, BufReader},
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW, CommDlgExtendedError,
+};
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum Fit {
+    Cover,
+    #[default]
+    Contain,
+    ScaleDown,
+    Stretch,
+    Center,
+    Tile,
+}
+
+impl Fit {
+    // Matches the two rows of choices in background.slint.
+    const ALL: [Self; 6] = [
+        Self::Cover,
+        Self::Contain,
+        Self::ScaleDown,
+        Self::Stretch,
+        Self::Center,
+        Self::Tile,
+    ];
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+pub struct Background {
+    color: [u8; 3],
+    image: bool,
+    path: Option<PathBuf>,
+    fit: Fit,
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self {
+            color: [222, 221, 215],
+            image: false,
+            path: None,
+            fit: Fit::default(),
+        }
+    }
+}
+
+type Pixels = SharedPixelBuffer<Rgba8Pixel>;
+
+pub(super) struct Pending {
+    path: PathBuf,
+    result: Receiver<Result<Pixels, &'static str>>,
+}
+
+fn decode(path: &Path) -> Result<Pixels, &'static str> {
+    const INVALID: &str = "无法读取图片，请检查格式或尝试较小的图片";
+    let file = File::open(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => "找不到原图，请重新选择图片",
+        io::ErrorKind::PermissionDenied => "没有权限读取这张图片",
+        _ => INVALID,
+    })?;
+    if file.metadata().map_err(|_| INVALID)?.len() > 32 * 1024 * 1024 {
+        return Err("请选择不超过 32 MB 的图片");
+    }
+    let mut reader = ImageReader::new(BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|_| INVALID)?;
+    reader.limits(notes::image_limits());
+    let mut decoder = reader.into_decoder().map_err(|_| INVALID)?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
+        return Err("图片尺寸超出限制");
+    }
+    let orientation = decoder.orientation().map_err(|_| INVALID)?;
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| INVALID)?;
+    image.apply_orientation(orientation);
+    let pixels = image.into_rgba8();
+    Ok(Pixels::clone_from_slice(
+        pixels.as_raw(),
+        pixels.width(),
+        pixels.height(),
+    ))
+}
+
+pub(super) fn connect(panel: &Panel) {
+    panel.on_background_source(|image| {
+        with_app(|app| {
+            if app.prefs.background.image != image {
+                app.prefs.background.image = image;
+                app.load_background();
+                app.save_background();
+            }
+        })
+    });
+    panel.on_background_preset(|color| {
+        with_app(|app| {
+            app.prefs.background.color = [color.red(), color.green(), color.blue()];
+            app.save_background();
+        })
+    });
+    panel.on_background_custom(|| with_app(App::pick_color));
+    panel.on_background_browse(|| with_app(App::pick_photo));
+    panel.on_background_mode(|index| {
+        with_app(|app| {
+            if let Some(fit) = Fit::ALL.get(index as usize) {
+                app.prefs.background.fit = *fit;
+                app.save_background();
+            }
+        })
+    });
+    panel.on_background_reset(|| {
+        with_app(|app| {
+            app.prefs.background = Background::default();
+            app.load_background();
+            app.save_background();
+        })
+    });
+}
+
+impl App {
+    fn sync_background(&self) {
+        let bg = &self.prefs.background;
+        let [r, g, b] = bg.color;
+        let color = Color::from_rgb_u8(r, g, b);
+        let dark = 299 * r as u32 + 587 * g as u32 + 114 * (b as u32) < 135000;
+        self.sidebar.set_wallpaper_color(color);
+        self.sidebar.set_wallpaper_dark(dark);
+        self.sidebar.set_wallpaper_fit(bg.fit as i32);
+        self.panel.set_background_color_value(color);
+        self.panel
+            .set_background_hex(format!("#{r:02X}{g:02X}{b:02X}").into());
+        self.panel.set_background_dark(dark);
+        self.panel.set_background_image(bg.image);
+        self.panel.set_background_fit(bg.fit as i32);
+        let name = bg
+            .path
+            .as_deref()
+            .and_then(Path::file_name)
+            .unwrap_or_default();
+        self.panel
+            .set_background_name(name.to_string_lossy().as_ref().into());
+    }
+
+    fn save_background(&self) {
+        self.sync_background();
+        if self.write_preferences().is_err() {
+            self.panel
+                .set_background_error("无法保存背景设置，请检查配置目录权限".into());
+        }
+    }
+
+    pub(super) fn load_background(&mut self) {
+        self.sync_background();
+        self.background_load = None;
+        self.panel.set_background_loading(false);
+        self.panel.set_background_error(Default::default());
+        self.sidebar.set_wallpaper(Image::default());
+        if self.prefs.background.image
+            && let Some(path) = self.prefs.background.path.clone()
+        {
+            self.start_photo(path);
+        }
+    }
+
+    fn start_photo(&mut self, path: PathBuf) {
+        // Dropping the old receiver prevents a late result undoing a reset or newer choice.
+        let (send, result) = mpsc::channel();
+        let file = path.clone();
+        self.panel.set_background_error(Default::default());
+        self.panel.set_background_loading(true);
+        self.background_load = Some(Pending { path, result });
+        std::thread::spawn(move || {
+            let _ = send.send(decode(&file));
+        });
+    }
+
+    pub(super) fn poll_background(&mut self) {
+        let Some(pending) = &self.background_load else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("图片加载失败"),
+            Ok(result) => result,
+        };
+        let pending = self.background_load.take().unwrap();
+        self.panel.set_background_loading(false);
+        match result {
+            Ok(pixels) => {
+                self.sidebar.set_wallpaper(Image::from_rgba8(pixels));
+                if self.prefs.background.path.as_ref() != Some(&pending.path) {
+                    self.prefs.background.path = Some(pending.path);
+                    self.save_background();
+                }
+            }
+            Err(message) => self.panel.set_background_error(message.into()),
+        }
+    }
+
+    fn pick_photo(&mut self) {
+        let result = notes::choose_image(self.panel_handle);
+        if let Some(click) = &self.click_away {
+            click.take_dismissal();
+        }
+        match result {
+            Ok(Some(path)) => self.start_photo(path),
+            Ok(None) => (),
+            Err(_) => self
+                .panel
+                .set_background_error("无法打开图片选择窗口".into()),
+        }
+    }
+
+    fn pick_color(&mut self) {
+        let [r, g, b] = self.prefs.background.color;
+        let mut custom = [0xffffff; 16];
+        let mut dialog = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: self.panel_handle,
+            rgbResult: u32::from_le_bytes([r, g, b, 0]),
+            lpCustColors: custom.as_mut_ptr(),
+            Flags: CC_FULLOPEN | CC_RGBINIT,
+            ..Default::default()
+        };
+        let chosen = unsafe { ChooseColorW(&mut dialog) };
+        if let Some(click) = &self.click_away {
+            click.take_dismissal();
+        }
+        if chosen != 0 {
+            let [r, g, b, _] = dialog.rgbResult.to_le_bytes();
+            self.prefs.background.color = [r, g, b];
+            self.save_background();
+        } else if unsafe { CommDlgExtendedError() } != 0 {
+            self.panel
+                .set_background_error("无法打开颜色选择窗口".into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        APP, Preferences,
+        tests::{click, test_app},
+    };
+    use slint::{ComponentHandle, PhysicalSize};
+
+    #[test]
+    fn sidebar_fit_modes_preserve_crop_stretch_and_tile() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = test_app(directory.path(), serde_json::json!({"labels":[]}));
+        app.sidebar.show().unwrap();
+        let bar = app.sidebar.window();
+        bar.set_size(PhysicalSize::new(216, 515));
+        let gray = [222, 221, 215];
+        let red = [255, 0, 0];
+        let blue = [0, 0, 255];
+        let picture = |width, height| {
+            let mut buf = Pixels::new(width, height);
+            for (i, p) in buf.make_mut_slice().iter_mut().enumerate() {
+                let x = i as u32 % width;
+                let [r, g, b] = if (width / 4..3 * width / 4).contains(&x) {
+                    blue
+                } else {
+                    red
+                };
+                *p = Rgba8Pixel { r, g, b, a: 255 };
+            }
+            app.sidebar.set_wallpaper(Image::from_rgba8(buf));
+        };
+        let sample = |mode: Fit, x: usize, y: usize, expected| {
+            app.sidebar.set_wallpaper_fit(mode as i32);
+            let pixel = bar.take_snapshot().unwrap().as_slice()[y * 216 + x];
+            assert_eq!([pixel.r, pixel.g, pixel.b], expected, "{mode:?} at {x},{y}");
+        };
+        picture(40, 20);
+        sample(Fit::Cover, 35, 105, blue);
+        sample(Fit::Contain, 35, 105, gray);
+        sample(Fit::Contain, 35, 225, red);
+        sample(Fit::ScaleDown, 35, 225, gray);
+        sample(Fit::ScaleDown, 108, 225, blue);
+        sample(Fit::Stretch, 35, 105, red);
+        sample(Fit::Center, 35, 225, gray);
+        sample(Fit::Center, 108, 225, blue);
+        sample(Fit::Tile, 5, 105, red);
+        sample(Fit::Tile, 180, 405, blue);
+        picture(432, 216);
+        sample(Fit::ScaleDown, 35, 225, red);
+        sample(Fit::Center, 35, 225, blue);
+    }
+
+    #[test]
+    fn background_settings_change_save_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path(), serde_json::json!({"labels":[]}));
+        app.prefs = serde_json::from_str(r#"{"auto_hide":true}"#).unwrap();
+        app.load_background();
+        connect(&app.panel);
+        app.open_settings();
+        let panel = app.panel.clone_strong();
+        let window = panel.window();
+        window.set_size(PhysicalSize::new(368, crate::SETTINGS_HEIGHT as u32));
+        APP.set(Some(app));
+        click(window, 80., 151.);
+        assert!(panel.get_background_open());
+        assert_eq!(panel.get_background_hex(), "#DEDDD7");
+        click(window, 323., 356.);
+        assert_eq!(panel.get_background_hex(), "#33353B");
+        click(window, 199., 94.);
+        assert!(panel.get_background_image());
+        assert_eq!(panel.get_background_fit(), Fit::Contain as i32);
+        click(window, 288., 255.);
+        let saved = || -> Preferences {
+            serde_json::from_slice(&std::fs::read(dir.path().join("preferences.json")).unwrap())
+                .unwrap()
+        };
+        assert_eq!(saved().background.fit, Fit::Tile);
+        assert_eq!(saved().background.color, [51, 53, 59]);
+        click(window, 301., 94.);
+        assert!(!panel.get_background_image());
+        assert_eq!(saved().background.color, [222, 221, 215]);
+        assert!(saved().auto_hide);
+        click(window, 26., 29.);
+        assert!(!panel.get_background_open());
+        APP.set(None);
+    }
+
+    #[test]
+    fn invalid_or_late_photos_do_not_replace_the_current_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path(), serde_json::json!({"labels":[]}));
+        let photo = dir.path().join("横图.png");
+        image::RgbImage::new(11, 7).save(&photo).unwrap();
+        let wait = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.background_load.is_some() {
+                app.poll_background();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        app.prefs.background.image = true;
+        app.start_photo(photo.clone());
+        wait(&mut app);
+        assert_eq!(app.sidebar.get_wallpaper().size().width, 11);
+        let bad = dir.path().join("invalid.jpg");
+        std::fs::write(&bad, b"broken").unwrap();
+        app.start_photo(bad);
+        wait(&mut app);
+        assert!(!app.panel.get_background_error().is_empty());
+        assert_eq!(app.prefs.background.path.as_ref(), Some(&photo));
+        assert_eq!(app.sidebar.get_wallpaper().size().width, 11);
+        std::fs::remove_file(&photo).unwrap();
+        app.load_background();
+        wait(&mut app);
+        assert_eq!(app.sidebar.get_wallpaper().size().width, 0);
+        assert!(!app.panel.get_background_error().is_empty());
+        app.start_photo(photo);
+        app.prefs.background = Background::default();
+        app.load_background();
+        assert!(app.background_load.is_none());
+        assert!(app.panel.get_background_error().is_empty());
+    }
+}

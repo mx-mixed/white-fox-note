@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod alarm;
+mod background;
 mod config;
 mod desktop;
 mod engine;
@@ -36,7 +37,7 @@ slint::include_modules!();
 
 type TaskKey = (String, String);
 type TaskResult = (TaskKey, Task, tasks::ResultView);
-const SETTINGS_HEIGHT: i32 = 358;
+const SETTINGS_HEIGHT: i32 = 412;
 
 enum TaskState {
     Running { current_period: bool },
@@ -49,6 +50,7 @@ struct App {
     directory: PathBuf,
     config: Config,
     prefs: Preferences,
+    background_load: Option<background::Pending>,
     results: HashMap<TaskKey, (Task, TaskState)>,
     task_events: (Sender<TaskResult>, Receiver<TaskResult>),
     plugins: HashMap<TaskKey, plugin::Run>,
@@ -80,6 +82,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.poll_background();
         self.poll_note();
         self.dismiss_outside_click();
         self.check_scheduled_resets();
@@ -303,6 +306,7 @@ impl App {
         self.selected = None;
         self.shown_result = None;
         self.panel.invoke_dismiss_colors();
+        self.panel.set_background_open(false);
         self.panel.set_settings(true);
         self.refresh();
         self.open_panel(PanelAnchor::SidebarBottom);
@@ -942,6 +946,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         slint::CloseRequestResponse::KeepWindowShown
     });
     panel.on_toggle_mode(toggle_mode);
+    background::connect(&panel);
     panel.on_dismiss(|| with_app(App::close_panel));
     panel.on_toggle_edit(|| with_app(App::toggle_edit));
     panel.on_note_edit_title(|text| with_app(|app| app.note_edit_title(text.as_str())));
@@ -1008,6 +1013,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         directory,
         config,
         prefs,
+        background_load: None,
         results: HashMap::new(),
         task_events: mpsc::channel(),
         plugins: HashMap::new(),
@@ -1026,6 +1032,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         note: None,
         tray: None,
     };
+    app.load_background();
     app.check_scheduled_resets();
     app.refresh();
     APP.set(Some(app));
@@ -1063,7 +1070,7 @@ mod tests {
         }
     }
 
-    fn test_app(directory: &std::path::Path, settings: serde_json::Value) -> App {
+    pub(crate) fn test_app(directory: &std::path::Path, settings: serde_json::Value) -> App {
         set_platform(Box::new(TestPlatform)).unwrap();
         App {
             sidebar: Sidebar::new().unwrap(),
@@ -1071,6 +1078,7 @@ mod tests {
             directory: directory.into(),
             config: serde_json::from_value(settings).unwrap(),
             prefs: Preferences::default(),
+            background_load: None,
             results: HashMap::new(),
             task_events: mpsc::channel(),
             plugins: HashMap::new(),

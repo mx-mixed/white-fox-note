@@ -29,6 +29,10 @@ pub(crate) fn choose_program(owner: HWND) -> io::Result<Option<PathBuf>> {
     native::choose_file(owner, false)
 }
 
+pub(crate) fn choose_image(owner: HWND) -> io::Result<Option<PathBuf>> {
+    native::choose_file(owner, true)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Format {
@@ -649,7 +653,7 @@ fn asset_key(bytes: &[u8]) -> String {
     id
 }
 
-fn image_limits() -> Limits {
+pub(crate) fn image_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(16384);
     limits.max_image_height = Some(16384);

@@ -281,6 +281,7 @@ impl Task {
 #[serde(default)]
 pub struct Preferences {
     pub auto_hide: bool,
+    pub background: crate::background::Background,
     pub labels: crate::labels::Presentation,
     pub statuses: HashMap<String, Status>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]

@@ -1,0 +1,167 @@
+import { Tap, Glyph, Symbol } from "shared.slint";
+import { ScrollView } from "std-widgets.slint";
+
+// The mode indices match Fit::ALL and the choice grid below.
+export component Wallpaper inherits Image {
+    in property <int> mode;
+    private property <bool> oversized: self.source.width * 1px > self.width
+        || self.source.height * 1px > self.height;
+    image-fit: root.mode == 0 ? ImageFit.cover
+        : root.mode == 1 || (root.mode == 2 && root.oversized) ? ImageFit.contain
+        : root.mode == 3 ? ImageFit.fill : ImageFit.preserve;
+    horizontal-tiling: root.mode == 5 ? ImageTiling.repeat : ImageTiling.none;
+    vertical-tiling: root.mode == 5 ? ImageTiling.repeat : ImageTiling.none;
+    horizontal-alignment: root.mode == 5 ? ImageHorizontalAlignment.left : ImageHorizontalAlignment.center;
+    vertical-alignment: root.mode == 5 ? ImageVerticalAlignment.top : ImageVerticalAlignment.center;
+}
+
+component Choice inherits Tap {
+    in property <bool> selected;
+    accessible-checkable: true; accessible-checked: root.selected;
+    border-radius: 8px; border-width: 1px;
+    border-color: root.focused ? #7d5a0e : root.selected ? #dbb451 : #dcd7cd;
+    background: root.selected ? #ffe28b : root.hovered ? #fff3cf : #fffdf9;
+    Text {
+        text: root.label; font-size: 13px; color: #2a2720;
+        font-weight: root.selected ? 650 : 450;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+struct Placement { title: string, hint: string }
+struct Preset { name: string, value: color }
+
+export component BackgroundSettings inherits Rectangle {
+    in property <bool> photo;
+    in property <color> base;
+    in property <string> hex;
+    in property <bool> dark;
+    in property <int> mode;
+    in property <string> filename;
+    in property <bool> loading;
+    in property <string> error;
+    callback source-changed(bool);
+    callback picked(color);
+    callback custom();
+    callback browse();
+    callback mode-changed(int);
+    callback reset();
+    private property <string> hint;
+    private property <[Placement]> modes: [
+        {title: "等比填充", hint: "保持比例铺满侧栏，超出部分居中裁切"},
+        {title: "等比适应", hint: "等比缩放，显示整张图，留白处使用底色"},
+        {title: "仅缩小", hint: "大图等比缩小，小图保持原尺寸，空白用底色补齐"},
+        {title: "拉伸", hint: "宽高分别缩放到铺满侧栏，图片可能变形"},
+        {title: "居中", hint: "按原尺寸居中，超出部分裁切，空白用底色补齐"},
+        {title: "平铺", hint: "从左上角开始，按原尺寸重复排列图片"},
+    ];
+    private property <[Preset]> presets: [
+        {name: "默认灰", value: #deddd7}, {name: "白色", value: #ffffff},
+        {name: "暖杏", value: #f4dfc1}, {name: "浅粉", value: #edcdd4},
+        {name: "薄荷", value: #bcded3}, {name: "雾蓝", value: #c3dbf2},
+        {name: "淡紫", value: #d9cfed}, {name: "炭黑", value: #33353b},
+    ];
+    ScrollView {
+        content-width: self.width;
+        content-height: 322px;
+        content := Rectangle {
+            x: 0px; y: 0px; width: parent.visible-width - 4px; height: 322px;
+            HorizontalLayout {
+                x: 0px; y: 0px; width: parent.width; height: 38px; spacing: 6px;
+                Choice {
+                    label: "纯色"; selected: !root.photo; horizontal-stretch: 1;
+                    clicked => { root.source-changed(false); }
+                }
+                Choice {
+                    label: "图片"; selected: root.photo; horizontal-stretch: 1;
+                    clicked => { root.source-changed(true); }
+                }
+                Tap {
+                    label: "恢复默认"; width: 74px; border-radius: 7px;
+                    background: self.hovered || self.focused ? #ddd9ce : transparent;
+                    clicked => { root.reset(); }
+                    Text {
+                        text: parent.label; color: #635944; font-size: 12px;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                }
+            }
+            if !root.photo: Tap {
+                x: 0px; y: 52px; width: parent.width; height: 156px;
+                label: "自定义背景色"; background: root.base; border-radius: 12px;
+                border-width: 1px; border-color: self.focused || self.hovered ? #ac863e : #25252026;
+                clicked => { root.custom(); }
+                Text {
+                    text: root.hex; color: root.dark ? white : #27261f;
+                    font-size: 21px; font-weight: 650;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            if root.photo: Tap {
+                x: 0px; y: 51px; width: parent.width; height: 43px;
+                label: root.filename == "" ? "选择图片" : "更换图片";
+                border-radius: 8px; border-width: 1px; border-color: self.focused ? #7d5a0e : #dcd7cd;
+                background: self.hovered ? #fff3cf : #fffdf9;
+                clicked => { root.browse(); }
+                Symbol { x: 12px; y: 12px; size: 19px; glyph: Glyph.folder; }
+                Text {
+                    x: 41px; width: parent.width - 54px; height: parent.height;
+                    text: root.loading ? "正在加载…" : root.filename == "" ? "选择图片…" : root.filename;
+                    color: #2a2720; font-size: 13px; overflow: elide; vertical-alignment: center;
+                }
+            }
+            if root.photo: Rectangle {
+                x: 0px; y: 106px; width: parent.width; height: 96px;
+                for option[index] in root.modes: Choice {
+                    width: (parent.width - 12px) / 3; height: 44px;
+                    x: Math.mod(index, 3) * (self.width + 6px); y: index < 3 ? 0px : 51px;
+                    label: option.title; selected: root.mode == index;
+                    clicked => { root.mode-changed(index); }
+                    changed hovered => { root.hint = self.hovered ? option.hint : ""; }
+                }
+            }
+            if root.photo && root.hint != "": Rectangle {
+                x: 0px; y: 206px; width: parent.width; height: 24px;
+                border-radius: 5px; background: #302f2c;
+                Text {
+                    text: root.hint; font-size: 11px; color: white;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+            }
+            Text {
+                x: 0px; y: 233px; height: 25px;
+                text: root.photo ? "底色" : "背景色";
+                font-size: 13px; font-weight: 650; color: #332f27; vertical-alignment: center;
+            }
+            Tap {
+                x: parent.width - 142px; y: 231px; width: 142px; height: 28px;
+                label: "自定义颜色"; border-radius: 6px;
+                background: self.hovered || self.focused ? #ddd9ce : transparent;
+                clicked => { root.custom(); }
+                Text {
+                    x: 0px; width: parent.width - 6px; height: parent.height;
+                    text: root.photo ? root.hex + "   自定义…" : "自定义…";
+                    font-size: 12px; color: #554b36; horizontal-alignment: right; vertical-alignment: center;
+                }
+            }
+            HorizontalLayout {
+                x: 0px; y: 264px; width: parent.width; height: 32px; spacing: 7px;
+                for preset in root.presets: Tap {
+                    label: preset.name; background: preset.value; horizontal-stretch: 1;
+                    accessible-checkable: true; accessible-checked: root.base == preset.value;
+                    border-radius: 7px; border-width: 1px;
+                    border-color: self.hovered || self.focused || self.accessible-checked ? #796536 : #25252030;
+                    clicked => { root.picked(preset.value); }
+                    if root.base == preset.value: Symbol {
+                        glyph: Glyph.tick; ink: root.dark ? white : #302a20; size: 18px;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    }
+                }
+            }
+            if root.error != "": Text {
+                x: 0px; y: 299px; width: parent.width; height: 23px; color: #a12627;
+                text: root.error; font-size: 12px; vertical-alignment: center; overflow: elide;
+            }
+        }
+    }
+}
