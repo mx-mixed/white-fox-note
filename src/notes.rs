@@ -664,8 +664,11 @@ impl Editor {
         let mut pictures = Vec::new();
         let text = rtf::inflate(content, |picture| {
             let marker = format!("{prefix}{}End", pictures.len());
-            pictures.push((marker.clone(), picture.id.to_owned(), picture.width));
-            Ok(marker)
+            // Preserve the RTF group boundary. Otherwise a preceding control
+            // word such as \pard consumes the marker as part of its name.
+            let group = format!("{{{marker}}}");
+            pictures.push((marker, picture.id.to_owned(), picture.width));
+            Ok(group)
         })?;
         control.read_only(false);
         control.load_rtf(&text)?;
@@ -1052,6 +1055,42 @@ mod tests {
         assert_eq!(
             rtf::selected_picture(&editor.control.rtf(false).unwrap()),
             rtf::Picture::new("img-123", 25)
+        );
+    }
+
+    #[test]
+    fn switching_from_split_to_rich_restores_a_picture_after_a_paragraph_reset() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("notes").join(asset_key(b"switch"));
+        fs::create_dir_all(root.join("images")).unwrap();
+        let image = png_bytes(DynamicImage::new_rgb8(96, 64)).unwrap();
+        let id = asset_key(&image);
+        let original = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(&image));
+        fs::write(root.join("images").join(&id), &original).unwrap();
+        let rich = rtf::document(&format!(
+            r"before\par\pard{{\*\whitefoximage {id} 30}}\par after"
+        ));
+        let source = "# 测试\n\n- [ ] 合成数据";
+        fs::write(
+            root.join("document.json"),
+            serde_json::json!({"format":"markdown","markdown_mode":"split",
+                "markdown":source,"rich_rtf":rich})
+            .to_string(),
+        )
+        .unwrap();
+        let mut editor = Editor::open("switch".into(), directory.path(), host.0, true).unwrap();
+        for _ in 0..2 {
+            editor.action("rich").unwrap();
+            let saved = editor.control.rtf(false).unwrap();
+            assert_eq!(rtf::selected_picture(&saved), rtf::Picture::new(&id, 30));
+            assert!(editor.control.text().contains("after"));
+            editor.action("markdown").unwrap();
+            assert_eq!(editor.control.text(), source);
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("images").join(id)).unwrap(),
+            original
         );
     }
 
