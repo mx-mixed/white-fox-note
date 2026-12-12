@@ -179,7 +179,7 @@ export component MarkdownEditor inherits Rectangle {
     // are painted by Slint's own text engine while caret/hit geometry comes
     // from our parley layout — different physical fonts would make the caret
     // drift further from the painted text the longer the line is
-    in property <string> font-family: "sans-serif";
+    in property <string> font-family: "Microsoft YaHei UI";
     in property <string> mono-font-family: "monospace";
     in property <bool> read-only: false;
     // styling: pick a preset via `dark`, or assign a custom `theme`
@@ -318,40 +318,27 @@ export component MarkdownEditor inherits Rectangle {
     public function overlay-copy() { overlay.copy(); }
     public function overlay-paste() { overlay.paste(); }
 
-    // find & replace bar (Ctrl+F / Ctrl+H), sits between toolbar and viewport
+    private property <bool> replace-expanded;
+    out property <length> viewport-height: viewport.height;
+    changed find-visible => { if (!self.find-visible) { self.replace-expanded = false; } }
     find-bar := Rectangle {
-        x: 0; y: 0px; width: parent.width; height: 34px;
-        visible: root.find-visible && !root.focus-mode;
+        x: 0; y: 0; width: parent.width; height: root.replace-expanded ? 62px : 32px;
+        visible: root.find-visible && !root.focus-mode && !root.read-only;
         background: root.theme.toolbar-bg;
-        find-bottom-border := Rectangle { y: parent.height - 1px; height: 1px; background: root.theme.toolbar-border; }
-
-        Flickable {
-            x: 0; y: 5px; width: parent.width; height: 24px;
-            content-width: fb.preferred-width + 16px;
-            fb := HorizontalLayout {
-            x: 8px; height: 24px; spacing: 6px;
-            Text {
-                text: "Find:";
-                font-size: 12px;
-                color: root.theme.text;
-                vertical-alignment: center;
-            }
+        HorizontalLayout {
+            x: 3px; y: 3px; width: parent.width - 6px; height: 26px; spacing: 2px;
+            ToolbarButton { th: root.theme; label: "⇄"; tip: "展开或收起替换"; active: root.replace-expanded;
+                clicked => { root.replace-expanded = !root.replace-expanded; } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
             Rectangle {
-                width: 220px; height: 24px;
-                background: root.theme.page-bg;
-                border-width: 1px;
-                border-color: root.theme.toolbar-border;
-                border-radius: 3px;
+                horizontal-stretch: 1; height: 24px;
+                background: root.theme.page-bg; border-width: 1px;
+                border-color: find-input.has-focus ? root.theme.link : root.theme.toolbar-border;
+                border-radius: 4px;
                 find-input := TextInput {
-                    x: 4px; y: 0; width: parent.width - 8px; height: parent.height;
+                    x: 5px; width: parent.width - 10px; height: parent.height;
+                    single-line: true; font-size: 12px; color: root.theme.text;
                     text: root.find-query;
-                    font-size: 12px;
-                    color: root.theme.text;
-                    changed text => {
-                        if (self.text != root.find-query) {
-                            root.find-changed(self.text);
-                        }
-                    }
+                    edited => { root.find-changed(self.text); }
                     key-pressed(e) => {
                         if (e.text == Key.Return) {
                             if (e.modifiers.shift) { root.find-prev(); } else { root.find-next(); }
@@ -362,48 +349,40 @@ export component MarkdownEditor inherits Rectangle {
                     }
                 }
             }
-            count-lbl := Text {
-                text: root.find-count;
-                font-size: 11px;
-                color: root.theme.muted;
-                vertical-alignment: center;
-                min-width: 44px;
-            }
-            ToolbarButton { th: root.theme; label: "^"; tip: "Previous match (Shift+Enter)"; clicked => { root.find-prev(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "v"; tip: "Next match (Enter)"; clicked => { root.find-next(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "Aa"; active: root.find-case; tip: "Match case"; clicked => { root.find-case = !root.find-case; root.find-options-changed(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "ab"; active: root.find-word; tip: "Whole word"; clicked => { root.find-word = !root.find-word; root.find-options-changed(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            Rectangle { width: 1px; height: 18px; background: root.theme.toolbar-border; }
-            Text {
-                text: "Replace:";
-                font-size: 12px;
-                color: root.theme.text;
-                vertical-alignment: center;
-            }
+            Text { text: root.find-count; width: 45px; font-size: 11px; color: root.theme.muted;
+                overflow: elide; horizontal-alignment: center; vertical-alignment: center; }
+            ToolbarButton { th: root.theme; label: "↑"; tip: "上一个匹配项"; 
+                clicked => { root.find-prev(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
+            ToolbarButton { th: root.theme; label: "↓"; tip: "下一个匹配项"; 
+                clicked => { root.find-next(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
+            ToolbarButton { th: root.theme; label: "Aa"; tip: "区分大小写"; active: root.find-case;
+                clicked => { root.find-case = !root.find-case; root.find-options-changed(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
+            ToolbarButton { th: root.theme; label: "ab"; tip: "全字匹配"; active: root.find-word;
+                clicked => { root.find-word = !root.find-word; root.find-options-changed(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
+            ToolbarButton { th: root.theme; label: "×"; tip: "关闭查找 (Esc)"; 
+                clicked => { root.find-close(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
+        }
+        if root.replace-expanded: HorizontalLayout {
+            x: 5px; y: 32px; width: parent.width - 10px; height: 26px; spacing: 4px;
             Rectangle {
-                width: 180px; height: 24px;
-                background: root.theme.page-bg;
-                border-width: 1px;
-                border-color: root.theme.toolbar-border;
-                border-radius: 3px;
+                horizontal-stretch: 1; height: 24px;
+                background: root.theme.page-bg; border-width: 1px;
+                border-color: repl-input.has-focus ? root.theme.link : root.theme.toolbar-border;
+                border-radius: 4px;
                 repl-input := TextInput {
-                    x: 4px; y: 0; width: parent.width - 8px; height: parent.height;
-                    font-size: 12px;
-                    color: root.theme.text;
+                    x: 5px; width: parent.width - 10px; height: parent.height;
+                    single-line: true; font-size: 12px; color: root.theme.text;
+                    accepted => { root.find-replace(self.text); }
                     key-pressed(e) => {
-                        if (e.text == Key.Return) {
-                            root.find-replace(self.text);
-                            return accept;
-                        }
                         if (e.text == Key.Escape) { root.find-close(); return accept; }
                         return reject;
                     }
                 }
             }
-            ToolbarButton { th: root.theme; label: "repl"; tip: "Replace current match (Enter)"; clicked => { root.find-replace(repl-input.text); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "all"; tip: "Replace all matches"; clicked => { root.find-replace-all(repl-input.text); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            ToolbarButton { th: root.theme; label: "x"; tip: "Close find bar (Esc)"; clicked => { root.find-close(); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
-            }
+            ToolbarButton { th: root.theme; label: "替换"; tip: "替换当前匹配项"; 
+                clicked => { root.find-replace(repl-input.text); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
+            ToolbarButton { th: root.theme; label: "全部替换"; tip: "替换全部匹配项"; 
+                clicked => { root.find-replace-all(repl-input.text); } tip-hover(t, s, x) => { root.set-chrome-tip(t, s, x); } }
         }
     }
 
@@ -411,9 +390,9 @@ export component MarkdownEditor inherits Rectangle {
     // side calls ensure_caret_visible), so a clipped rectangle is used
     // instead of a Flickable — no implicit auto-scrolling of the overlay.
     viewport := Rectangle {
-        x: 0; y: (0px) + ((root.find-visible && !root.focus-mode) ? 34px : 0px);
+        x: 0; y: find-bar.visible ? find-bar.height : 0px;
         width: parent.width;
-        height: parent.height - (0px) - ((root.find-visible && !root.focus-mode) ? 34px : 0px);
+        height: max(0px, parent.height - self.y);
         clip: true;
             // outside the sheet the canvas shows (preset page widths)
             background: root.page-mode == 3 ? root.theme.page-bg : root.theme.canvas-bg;
@@ -651,8 +630,9 @@ export component MarkdownEditor inherits Rectangle {
 
                 // link editor popup (on top of everything in content)
                 if !root.read-only && root.link-popup.visible: Rectangle {
-                    x: clamp(root.link-popup.x, 1px, max(1px, root.width - self.width - 2px)); y: root.link-popup.y;
-                    width: root.link-popup.width;
+                    x: clamp(root.link-popup.x, 1px, max(1px, root.width - self.width - 2px)); y: root.link-popup.y + self.height < root.viewport-y + viewport.height
+                        ? root.link-popup.y : max(root.viewport-y, root.link-popup.y - self.height - 28px);
+                    width: min(root.link-popup.width, root.width - 4px);
                     height: root.link-popup.is-image ? 58px : 30px;
                     background: root.theme.toolbar-bg;
                     border-color: root.theme.toolbar-border;
@@ -714,11 +694,11 @@ export component MarkdownEditor inherits Rectangle {
                         border-radius: 3px;
                         background: rm-ta.has-hover ? root.theme.toolbar-hover : transparent;
                         Text {
-                            text: "X"; font-size: 11px; color: root.theme.toolbar-text;
+                            text: "×"; font-size: 11px; color: root.theme.toolbar-text;
                             x: parent.width / 2 - self.width / 2; y: parent.height / 2 - self.height / 2;
                         }
                         rm-ta := TouchArea {
-                            clicked => { root.link-popup-removed(); }
+                            clicked => { root.link-popup-dismissed(); }
                         }
                     }
                 }
@@ -764,7 +744,7 @@ export component MarkdownEditor inherits Rectangle {
     // chrome button tooltip (toolbar/find-bar), shown just below the chrome
     if root.chrome-tip != "": Rectangle {
         x: min(max(root.chrome-tip-x + 6px, 0px), max(root.width - self.width - 4px, 0px));
-        y: 2px;
+        y: viewport.y;
         width: chrome-tip-txt.width + 14px;
         height: 22px;
         background: root.theme.tooltip-bg;
@@ -782,10 +762,10 @@ export component MarkdownEditor inherits Rectangle {
     }
 
     // hover tooltip (screen-fixed, above content, below the context menu)
-    if root.hover-tip != "" && root.chrome-tip == "": Rectangle {
+    if root.hover-tip != "" && content-ta.has-hover && root.chrome-tip == "" && !root.ctx-visible: Rectangle {
         x: min(root.hover-tip-x + 14px, root.width - self.width - 4px);
         y: min(max(viewport.y + root.hover-tip-y - root.viewport-y + 20px, 0px), root.height - self.height - 4px);
-        width: tip-txt.width + 14px;
+        width: min(tip-txt.preferred-width + 14px, root.width - 8px);
         height: 22px;
         background: root.theme.tooltip-bg;
         border-color: root.theme.toolbar-border;
@@ -795,14 +775,14 @@ export component MarkdownEditor inherits Rectangle {
         drop-shadow-color: #00000033;
         tip-txt := Text {
             x: 7px; y: parent.height / 2 - self.height / 2;
-            text: root.hover-tip;
+            text: root.hover-tip; width: parent.width - 14px; overflow: elide;
             font-size: 11px;
             color: root.theme.tooltip-text;
         }
     }
 
     // right-click context menu (screen-fixed, on top of everything)
-    if root.ctx-visible: ctx-menu := Rectangle {
+    if root.ctx-visible && !root.read-only: ctx-menu := Rectangle {
         property <length> item-h: 26px;
         property <length> full-h: root.ctx-items.length * self.item-h;
         x: min(max(root.ctx-x, 0px), max(root.width - self.width - 4px, 0px));

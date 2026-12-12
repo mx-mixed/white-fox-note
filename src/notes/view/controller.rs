@@ -26,6 +26,7 @@ use crate::{
     Panel as AppWindow,
 };
 
+const CULL_THRESHOLD: usize = 80;
 pub const PAD_LEFT: f32 = 12.0;
 pub const PAD_RIGHT: f32 = 12.0;
 pub const PAD_TOP: f32 = 8.0;
@@ -372,7 +373,7 @@ impl Controller {
         // Viewport culling: on large documents only paint blocks near the
         // visible window (layouts stay memoized in the engine, so heights of
         // offscreen blocks are cheap); small documents paint everything.
-        let cull = parsed.blocks.len() > 400;
+        let cull = parsed.blocks.len() > CULL_THRESHOLD;
         let vp_y0 = ui.get_viewport_y() as f32;
         let vp_h0 = self.viewport_height(ui);
         let vis_lo = vp_y0 - vp_h0;
@@ -2581,7 +2582,7 @@ impl Controller {
         let max_scroll = (ui.get_content_height() as f32 - self.viewport_height(ui)).max(0.0);
         let vp = (ui.get_viewport_y() as f32 - delta_y).clamp(0.0, max_scroll);
         ui.set_viewport_y(len(vp));
-        if self.ed.ctx.parsed.blocks.len() > 400 {
+        if self.ed.ctx.parsed.blocks.len() > CULL_THRESHOLD {
             self.reproject(ui);
         }
         ui.set_viewport_y(len(vp)); // a pure scroll must not be caret-clamped back
@@ -2794,6 +2795,7 @@ impl Controller {
         if self.find_query == q {
             return;
         }
+        self.find_matches.clear();
         self.find_query = q.to_string();
         self.find_idx = 0;
         self.reproject(ui);
@@ -2878,8 +2880,13 @@ impl Controller {
         if !self.find_open || self.find_query.is_empty() {
             return;
         }
-        let q = self.find_query.clone();
-        self.ed.replace_all(&q, text);
+        let matches = std::mem::take(&mut self.find_matches);
+        if matches.is_empty() {
+            return;
+        }
+        self.ed.apply(None, |doc, sel, ctx| {
+            i_slint_markdown::ops::replace_matches(doc, sel, &matches, text, ctx);
+        });
         self.find_matches.clear();
         self.find_idx = 0;
         self.reproject(ui);

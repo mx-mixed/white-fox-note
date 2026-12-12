@@ -11,8 +11,8 @@ pub fn split_size_suffix(raw: &str) -> (&str, Option<(f32, f32)>) {
         if !spec.is_empty() {
             let lower = spec.to_ascii_lowercase();
             if let Some(x) = lower.find('x') {
-                let w = lower[..x].trim().parse::<f32>().ok().filter(|v| *v > 0.0);
-                let h = lower[x + 1..].trim().parse::<f32>().ok().filter(|v| *v > 0.0);
+                let w = lower[..x].trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+                let h = lower[x + 1..].trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
                 if w.is_some() || h.is_some() {
                     return (url.trim_end(), Some((w.unwrap_or(0.0), h.unwrap_or(0.0))));
                 }
@@ -33,19 +33,10 @@ pub fn image_box_size_sized(size: (u32, u32), explicit: Option<(f32, f32)>, max_
             let scale = (max_w / ew).min(max_h / eh).min(1.0);
             return (ew * scale, eh * scale);
         }
-        let natural = Some(size);
-        if let Some((nw, nh)) = natural {
-            if ew > 0.0 {
-                let s = (max_w / ew).min(1.0);
-                return (ew * s, nh as f32 * (ew / nw as f32) * s);
-            }
-            let s = (max_h / eh).min(1.0);
-            return (nw as f32 * (eh / nh as f32) * s, eh * s);
-        }
-        if ew > 0.0 {
-            return (max_w.min(ew), (max_h * 0.6).max(60.0));
-        }
-        return ((max_w * 0.4).max(80.0), max_h.min(eh));
+        let (nw, nh) = (size.0 as f32, size.1 as f32);
+        let desired = if ew > 0.0 { ew / nw } else { eh / nh };
+        let scale = desired.min(max_w / nw).min(max_h / nh);
+        return (nw * scale, nh * scale);
     }
     let w = size.0 as f32;
     let h = size.1 as f32;

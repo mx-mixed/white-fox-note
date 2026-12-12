@@ -1245,6 +1245,32 @@ mod tests {
     }
 
     #[test]
+    fn markdown_find_replace_uses_highlighted_matches_and_undo() {
+        let host = Host::new();
+        let directory = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("search".into(), directory.path(), host.0, true).unwrap();
+        let ui = bind_panel(&mut editor);
+        editor.action("markdown").unwrap();
+        editor.control.replace_text("Fox fox Foxes Fox");
+        editor.action("md-view").unwrap();
+        let mut find = i_slint_core::items::KeyEvent::default();
+        find.text = "f".into();
+        find.modifiers.control = true;
+        ui.invoke_editor_overlay_key_pressed(find);
+        assert!(ui.get_editor_find_visible());
+        ui.invoke_editor_find_changed("Fox".into());
+        ui.set_editor_find_case(true);
+        ui.set_editor_find_word(true);
+        ui.invoke_editor_find_options_changed();
+        ui.invoke_editor_find_replace_all("狐".into());
+        editor.save().unwrap();
+        assert_eq!(editor.document.markdown, "狐 fox Foxes 狐");
+        ui.invoke_editor_action("undo".into());
+        editor.save().unwrap();
+        assert_eq!(editor.document.markdown, "Fox fox Foxes Fox");
+    }
+
+    #[test]
     fn long_markdown_scrolls_and_rebinds_cleanly() {
         use slint::Model;
         let host = Host::new();
@@ -1261,6 +1287,7 @@ mod tests {
         assert!(ui.get_content_height() > ui.get_editor_height());
         ui.invoke_editor_scrolled(-500., false);
         assert!(ui.get_viewport_y() > 0.);
+        assert!(ui.get_blocks().row_count() < 100);
         eprintln!(
             "500 blocks: {:?}, {} projected",
             started.elapsed(),

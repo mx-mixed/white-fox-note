@@ -4002,6 +4002,11 @@ pub fn replace_range(doc: &mut Doc, sel: &mut Selection, range: &ByteRange, text
 /// Replace every match of `query` with `text`. Returns the number replaced.
 pub fn replace_all(doc: &mut Doc, sel: &mut Selection, query: &str, text: &str, ctx: &mut OpCtx) -> usize {
     let ranges = find_ranges(ctx, query);
+    replace_matches(doc, sel, &ranges, text, ctx)
+}
+
+/// Replace exactly the matches the host has highlighted, in one transaction.
+pub fn replace_matches(doc: &mut Doc, sel: &mut Selection, ranges: &[ByteRange], text: &str, ctx: &mut OpCtx) -> usize {
     let n = ranges.len();
     let mut edits: Vec<(usize, usize, usize)> = Vec::new();
     for r in ranges.iter().rev() {

@@ -80,7 +80,8 @@ try {
         $writer.WriteLine("White Fox Note $version third-party notices")
         $writer.WriteLine('DisplayWeave uses MIT. See DisplayWeave-LICENSE.txt.')
         $writer.WriteLine("Slint attribution: https://github.com/mx-mixed/white-fox-note/releases/tag/$version")
-        $writer.WriteLine("MarkdownEditor widget and controller")
+        $markdownSource = 'https://github.com/Don-Moahskarton/slint/tree/32bcdbda27a429851e3730f1e20a0b20b1dac48f'
+        $writer.WriteLine("MarkdownEditor widget and controller ($markdownSource/ui-libraries/markdown)")
         $writer.WriteLine([IO.File]::ReadAllText((Join-Path $root 'vendor/MarkdownEditor-MIT.txt')))
         $runtime = $resolved | Where-Object { $_ -ne $metadata.resolve.root } |
             ForEach-Object { $packages[$_] } | Sort-Object name, version
@@ -89,7 +90,12 @@ try {
             $label = "$($package.name) $($package.version)"
             $writer.WriteLine()
             $writer.WriteLine("===== $label =====")
-            $writer.WriteLine("Source: https://crates.io/crates/$($package.name)/$($package.version)")
+            if ($package.name -eq 'i-slint-markdown') {
+                $writer.WriteLine("Source: $markdownSource/internal/markdown")
+                $writer.WriteLine("Adapted for White Fox Note: https://github.com/mx-mixed/white-fox-note/tree/$version/vendor/md-core")
+            } else {
+                $writer.WriteLine("Source: https://crates.io/crates/$($package.name)/$($package.version)")
+            }
             if ($package.license -like '*LicenseRef-Slint-Royalty-free-2.0*') {
                 $writer.WriteLine('LicenseRef-Slint-Royalty-free-2.0')
                 $files = @(Get-Item -LiteralPath (Join-Path $dir 'LICENSES\LicenseRef-Slint-Royalty-free-2.0.md'))

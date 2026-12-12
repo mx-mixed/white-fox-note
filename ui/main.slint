@@ -954,10 +954,7 @@ export component Panel inherits Window {
     }
     // MarkdownEditor host bindings adapted from Don-Moahskarton, MIT.
     in-out property <string> document;
-
-
-
-    out property <length> editor-height: editor.height - (root.editor-find-visible ? 34px : 0px);
+    out property <length> editor-height: editor.viewport-height;
     out property <length> editor-width: editor.width;
     callback editor-open-link(string);
     callback editor-image(string) -> image;

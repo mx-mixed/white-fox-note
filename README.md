@@ -21,7 +21,13 @@ Windows 10 / 11 x64 桌面侧栏。界面使用 Rust 和 Slint，右侧保留为
 
 Markdown 工具栏支持加粗、斜体、删除线、代码、无序列表、有序列表、复选框、标题、超链接、附件和图片。富文本也支持超链接和附件。选中文字后插入链接会使用选中文字作为链接名称，在查看时点击链接即可打开。编辑富文本或 Markdown 排版视图时，按住 Ctrl 点击可打开链接。点击附件会在资源管理器定位记事保存的副本。图片可通过工具栏选择或从剪贴板粘贴。选中富文本图片后，可用工具栏的减号和加号调整显示尺寸。原图独立保存。
 
-记事编辑和 Markdown 预览使用 Windows 原生 Rich Edit 控件。v0.1.6 保存的 Markdown、富文本和图片会沿用，编辑旧富文本时会保存原生格式。
+Markdown 的排版视图使用 Rust 和 Slint 原生绘制。Markdown 源码和富文本沿用 Windows Rich Edit。**富文本和 Markdown 各自保留一份正文**，切换格式会保存当前内容并恢复另一份正文。旧版的记事和原图继续沿用。
+
+#### Markdown 排版视图
+
+- 在视图或对比下半区直接编辑。单击复选框切换完成状态。右键可以插入表格、引用、代码块和分割线。右键表格可增删行列、调整列对齐。较短的面板可在菜单内滚动。
+- 用 `Ctrl+F` 查找，点左侧的 `⇄` 展开替换。可切换大小写和全字匹配。按 `Ctrl+G` 跳转到指定行，`Ctrl+滚轮` 缩放，`Ctrl+Z` 撤销。
+- 解析使用 pulldown-cmark，开启表格、任务列表、删除线、脚注、数学标记等扩展。公式和 Mermaid 图保留源码。视图只加载当前记事的图片，不会自动请求网络图片或执行网页脚本。需要查看原始标记时可切回源码模式。
 
 ### 任务标签
 
@@ -126,6 +132,6 @@ Start-Process .\target\release\white-fox-note.exe
 
 ## 许可
 
-白狐标签采用 [MIT 许可证](LICENSE)。DisplayWeave 和 Slint 各自适用其许可证。
+白狐标签采用 [MIT 许可证](LICENSE)。DisplayWeave 和 Slint 各自适用其许可证。Markdown 组件的来源、改动和许可见[第三方说明](vendor/README.md)。
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)

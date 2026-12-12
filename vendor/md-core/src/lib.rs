@@ -15,7 +15,6 @@
 //! - [`table`]: GFM table grid round-trip
 //! - [`layout`]: parley layout + conceal map + hit-testing (still Slint-free)
 //! - [`sanitize`]: render-time HTML/URL sanitization
-//! - [`html`]: standalone HTML export (copy/export as HTML)
 //! - [`Editor`]: the convenient facade the view drives.
 
 pub mod doc;
