@@ -103,6 +103,7 @@ global Glyph {
     out property <string> pin: "M 9 3 H 17 M 10 4 L 9 10 L 5 14 H 19 L 15 10 L 16 4 M 12 14 V 22";
     out property <string> lock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 V 11 M 12 15 V 18";
     out property <string> unlock: "M 5 11 H 19 V 21 H 5 Z M 8 11 V 8 A 4 4 0 0 1 16 8 M 12 15 V 18";
+    out property <string> plus: "M 12 4 V 20 M 4 12 H 20";
     out property <string> more: "M 4 11 A 1 1 0 1 1 4 13 A 1 1 0 1 1 4 11 M 12 11 A 1 1 0 1 1 12 13 A 1 1 0 1 1 12 11 M 20 11 A 1 1 0 1 1 20 13 A 1 1 0 1 1 20 11";
     out property <string> home: "M 2 11 L 12 3 L 22 11 M 5 10 V 21 H 10 V 15 H 14 V 21 H 19 V 10";
     out property <string> notes: "M 5 3 H 20 V 21 H 5 Z M 3 7 H 7 M 3 12 H 7 M 3 17 H 7 M 10 8 H 17 M 10 12 H 17 M 10 16 H 15";
@@ -267,6 +268,24 @@ component NoteTool inherits Tap {
     changed hovered => { root.hint(root.hovered ? root.label : ""); }
 }
 
+component NewLabelOption inherits Tap {
+    in property <string> glyph;
+    in property <bool> highlighted;
+    height: 36px;
+    border-radius: 6px;
+    background: root.hovered || root.focused || root.highlighted ? #ffe8a4 : transparent;
+    Path {
+        x: 11px; y: 9px; width: 18px; height: 18px;
+        viewbox-width: 24; viewbox-height: 24;
+        commands: root.glyph; stroke-width: 1.7px; stroke: #433721; fill: transparent;
+    }
+    Text {
+        x: 40px; width: parent.width - 46px; height: parent.height;
+        text: root.label; color: #27241d; font-size: 14px;
+        vertical-alignment: center;
+    }
+}
+
 export component Sidebar inherits Window {
     title: "白狐标签";
     no-frame: true;
@@ -318,7 +337,7 @@ export component Sidebar inherits Window {
     TouchArea { clicked => { root.dismiss-panel(); } }
     FoxMark { x: 12px; y: 12px; }
     HorizontalLayout {
-        x: parent.width - 136px; y: 13px; width: 120px; height: 30px; spacing: 4px;
+        x: parent.width - 163px; y: 13px; width: 147px; height: 30px; spacing: 3px;
         ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.menu; label: "菜单（备用）"; hint(text) => { root.hint = text; } }
         ToolbarIcon { width: 27px; height: 30px; glyph: root.show-hidden ? Glyph.eye : Glyph.eye-off;
             active: root.show-hidden; label: root.show-hidden ? "关闭隐藏标签显示" : "显示隐藏标签";
@@ -329,17 +348,50 @@ export component Sidebar inherits Window {
         ToolbarIcon { width: 27px; height: 30px; glyph: root.locked ? Glyph.lock : Glyph.unlock; active: root.locked;
             label: root.locked ? "解锁标签顺序" : "锁定标签顺序"; clicked => { root.toggle-lock(); }
             hint(text) => { root.hint = text; } }
+        ToolbarIcon { width: 27px; height: 30px; glyph: Glyph.plus; label: "新增标签";
+            clicked => { root.hint = ""; add-menu.show(); }
+            hint(text) => { root.hint = text; } }
     }
-    HorizontalLayout {
-        x: 16px; y: 55px; width: parent.width - 32px; height: 30px; spacing: 8px;
-        NoteTool { text: "＋ 记事本"; label: "新增记事本"; horizontal-stretch: 1;
-            clicked => { root.add-label(false); } }
-        NoteTool { text: "＋ 任务"; label: "新增任务标签"; horizontal-stretch: 1;
-            clicked => { root.add-label(true); } }
+    add-menu := PopupWindow {
+        x: root.width - 150px; y: 48px; width: 136px; height: 84px;
+        close-policy: close-on-click-outside;
+        forward-focus: choices;
+        choices := FocusScope {
+            property <int> selection: -1;
+            key-pressed(event) => {
+                if event.text == Key.Escape { add-menu.close(); return accept; }
+                if event.text == Key.DownArrow || event.text == Key.UpArrow {
+                    self.selection = self.selection < 0 ? (event.text == Key.DownArrow ? 0 : 1) : 1 - self.selection;
+                    return accept;
+                }
+                if self.selection >= 0 && (event.text == Key.Return || event.text == " ") {
+                    if self.selection == 0 { new-note.clicked(); } else { new-task.clicked(); }
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                background: #fffdf8; border-color: #c8c1b2; border-width: 1px; border-radius: 9px;
+                VerticalLayout {
+                    padding: 6px;
+                    new-note := NewLabelOption {
+                        label: "记事本"; glyph: Glyph.notes; highlighted: choices.selection == 0;
+                        changed hovered => { if self.hovered { choices.selection = -1; } }
+                        clicked => { add-menu.close(); root.add-label(false); }
+                    }
+                    new-task := NewLabelOption {
+                        label: "任务"; glyph: Glyph.tasks; highlighted: choices.selection == 1;
+                        changed hovered => { if self.hovered { choices.selection = -1; } }
+                        clicked => { add-menu.close(); root.add-label(true); }
+                    }
+                }
+            }
+        }
     }
+    Rectangle { x: 16px; y: 55px; width: parent.width - 32px; height: 1px; background: #c6c5bc; }
     labels-view := ScrollView {
-        x: 10px; y: 100px;
-        width: parent.width - 20px; height: max(0px, parent.height - 184px);
+        x: 10px; y: 68px;
+        width: parent.width - 20px; height: max(0px, parent.height - self.y - 84px);
         content-width: self.width;
         content-height: max(self.visible-height, label-list.preferred-height + 3px);
         TouchArea {

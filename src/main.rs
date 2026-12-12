@@ -1095,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn creation_buttons_and_header_palette_respond_to_pointer_input() {
+    fn creation_menu_and_header_palette_respond_to_pointer_input() {
         use slint::PhysicalSize;
         use std::cell::Cell;
         let directory = tempfile::tempdir().unwrap();
@@ -1113,10 +1113,30 @@ mod tests {
         app.sidebar.show().unwrap();
         let bar = app.sidebar.window();
         bar.set_size(PhysicalSize::new(216, 600));
-        click(bar, 60., 68.);
+        let open = || {
+            click(bar, 186., 28.);
+            assert_eq!(
+                added.take(),
+                None,
+                "opening the menu must not create a label"
+            );
+        };
+        open();
+        click(bar, 132., 72.);
         assert_eq!(added.take(), Some(false));
-        click(bar, 155., 68.);
+        open();
+        click(bar, 132., 108.);
         assert_eq!(added.take(), Some(true));
+        open();
+        click(bar, 25., 180.);
+        click(bar, 132., 72.);
+        assert_eq!(added.take(), None, "clicking away must dismiss the menu");
+        open();
+        bar.dispatch_event(slint::platform::WindowEvent::KeyPressed {
+            text: slint::platform::Key::Escape.into(),
+        });
+        click(bar, 132., 108.);
+        assert_eq!(added.take(), None, "Escape must dismiss the menu");
 
         app.panel.set_note(true);
         app.panel.show().unwrap();
