@@ -64,7 +64,15 @@ impl View {
             loaded: HashMap::new(),
         }));
         let sizes = Rc::downgrade(&pictures);
-        let mut c = Controller::new("", ui.get_editor_width().max(100.));
+        let fonts = WindowInner::from_pub(ui.window())
+            .context()
+            .font_context()
+            .borrow()
+            .inner
+            .clone();
+        let engine = i_slint_markdown::layout::LayoutEngine::with_font_context(fonts);
+        let mut c = Controller::with_engine("", ui.get_editor_width().max(100.), engine);
+        c.font.family = "Microsoft YaHei UI".into();
         c.eng.image_size =
             Box::new(move |url| sizes.upgrade()?.borrow_mut().get(url).map(|(_, size)| size));
         let controller = Rc::new(RefCell::new(c));
@@ -304,5 +312,9 @@ impl Drop for View {
         self.ui.set_editor_find_visible(false);
         self.ui.set_editor_link_popup(Default::default());
         self.ui.set_dirty(false);
+        self.ui.set_viewport_y(0.);
+        self.ui.set_editor_hover_tip(Default::default());
+        self.ui.set_editor_hover_interactive(false);
+        self.ui.set_editor_find_query(Default::default());
     }
 }

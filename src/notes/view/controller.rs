@@ -19,7 +19,7 @@ use i_slint_core::items::{EventResult, KeyEvent};
 
 use slint::platform::Key;
 
-use slint::{Brush, Color, Model, ModelRc, SharedString, VecModel};
+use slint::{Brush, Color, ModelRc, SharedString, VecModel};
 
 use crate::{
     MdBlockView, MdBtn, MdCaret, MdDeco, MdImage, MdLinkPopup, MdMenuItem, MdRun, MdSelRect,
@@ -290,13 +290,6 @@ fn block_layout_w(content_width: f32, b: &Block) -> f32 {
 }
 
 impl Controller {
-    pub fn new(src: &str, width: f32) -> Self {
-        Self::with_engine(src, width, LayoutEngine::new())
-    }
-
-    /// Build with an explicit layout engine — the bench passes one whose
-    /// font context is Slint's own font collection, so our caret/hit
-    /// metrics match the glyphs Slint actually paints.
     pub fn with_engine(src: &str, width: f32, eng: LayoutEngine) -> Self {
         Self {
             ed: Editor::new(src),
@@ -1785,7 +1778,7 @@ impl Controller {
         }
         // hover tooltip (web-editor style): URL for links/images, hint for
         // footnote refs and task checkboxes
-        let tip = self.hover_tip_at(cx, cy);
+        let tip = self.hover_tip_at(cx, cy, ui.get_md_read_only());
         let changed = tip != self.hover_tip;
         self.hover_tip = tip;
         if changed {
@@ -1795,28 +1788,42 @@ impl Controller {
         }
     }
 
-    fn hover_tip_at(&mut self, cx: f32, cy: f32) -> String {
+    fn hover_tip_at(&mut self, cx: f32, cy: f32, read_only: bool) -> String {
         if self.task_checkbox_hit(cx, cy).is_some() {
-            return "Toggle task".to_string();
+            return if read_only {
+                String::new()
+            } else {
+                "切换完成状态".into()
+            };
         }
         let Some(off) = self.hit_at(cx, cy) else {
             return String::new();
         };
         if let Some((kind, _, _, url)) = self.ed.link_at_offset(off) {
             if !url.is_empty() {
-                return match kind {
-                    i_slint_markdown::model::MarkerKind::Image => {
-                        format!("Image: {url}  (Ctrl+Click to open)")
-                    }
-                    _ => format!("{url}  (Ctrl+Click to open)"),
-                };
+                if url.starts_with("note-image:") {
+                    return String::new();
+                }
+                let hint = if read_only { "单击" } else { "Ctrl + 单击" };
+                if super::rtf::file_attachment(&url).is_some() {
+                    return format!("{hint}定位附件");
+                }
+                if kind != i_slint_markdown::model::MarkerKind::Image
+                    && super::rtf::web_address(&url).is_some()
+                {
+                    return format!("{hint}打开 {url}");
+                }
             }
-            return "Edit link".to_string();
+            return if read_only {
+                String::new()
+            } else {
+                "编辑链接".into()
+            };
         }
         if self.ed.footnote_def_target(off).is_some() {
             return match self.ed.footnote_def_text(off) {
-                Some(t) if !t.is_empty() => format!("Jump to footnote — {t}"),
-                _ => "Jump to footnote".to_string(),
+                Some(t) if !t.is_empty() => format!("脚注 {t}"),
+                _ => "跳转到脚注".to_string(),
             };
         }
         String::new()
@@ -2553,12 +2560,14 @@ impl Controller {
             return;
         }
         self.font.size = size;
+        self.font.line_height = size * 1.35;
         self.eng.invalidate();
         self.reproject(ui);
     }
 
     pub fn zoom_reset(&mut self, ui: &AppWindow) {
         self.font.size = 14.0;
+        self.font.line_height = self.font.size * 1.35;
         self.eng.invalidate();
         self.reproject(ui);
     }
@@ -2572,7 +2581,9 @@ impl Controller {
         let max_scroll = (ui.get_content_height() as f32 - self.viewport_height(ui)).max(0.0);
         let vp = (ui.get_viewport_y() as f32 - delta_y).clamp(0.0, max_scroll);
         ui.set_viewport_y(len(vp));
-        self.reproject(ui); // re-cull the visible block window
+        if self.ed.ctx.parsed.blocks.len() > 400 {
+            self.reproject(ui);
+        }
         ui.set_viewport_y(len(vp)); // a pure scroll must not be caret-clamped back
     }
 
@@ -2905,7 +2916,11 @@ impl Controller {
                 }
             }
             "paste" => {
-                if let Some(t) = clipboard_get(ui) {
+                let uri = ui.invoke_editor_clipboard_read_image();
+                if !uri.is_empty() {
+                    self.ed.insert_image("图片", uri.as_str());
+                    self.reproject(ui);
+                } else if let Some(t) = clipboard_get(ui) {
                     if !t.is_empty() {
                         if !self.paste_url_over_selection(&t) {
                             self.ed.insert_text(&t);

@@ -1052,6 +1052,79 @@ mod tests {
     }
 
     #[test]
+    fn slint_input_method_commits_only_confirmed_chinese_and_paints_the_body() {
+        use i_slint_core::input::{InternalKeyEvent, KeyEventType};
+        use slint::{
+            ComponentHandle,
+            platform::{
+                Platform, PlatformError, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            },
+        };
+        use std::rc::Rc;
+        struct Canvas(Rc<MinimalSoftwareWindow>);
+        impl Platform for Canvas {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let canvas = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Canvas(canvas.clone()))).unwrap();
+        let host = Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::open("input".into(), dir.path(), host.0, true).unwrap();
+        let ui = bind_panel(&mut editor);
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(368, 615));
+        ui.window()
+            .dispatch_event(WindowEvent::WindowActiveChanged(true));
+        editor.action("markdown").unwrap();
+        editor.action("md-view").unwrap();
+        let draw = || {
+            let size = ui.window().size();
+            let mut pixels = vec![slint::Rgb8Pixel::default(); (size.width * size.height) as usize];
+            ui.window().request_redraw();
+            canvas.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, size.width as usize);
+            });
+            pixels
+                .into_iter()
+                .skip(230 * size.width as usize)
+                .collect::<Vec<_>>()
+        };
+        let before = draw();
+        for (candidate, confirmed) in [("zhong", "中"), ("wen", "文")] {
+            for end in 1..=candidate.len() {
+                let preedit = InternalKeyEvent {
+                    event_type: KeyEventType::UpdateComposition,
+                    preedit_text: candidate[..end].into(),
+                    ..Default::default()
+                };
+                ui.window().dispatch_event(WindowEvent::internal(preedit));
+                editor.poll().unwrap();
+                assert!(!ui.get_document().contains(candidate));
+                assert_eq!(ui.get_document(), if confirmed == "中" { "" } else { "中" });
+            }
+            let mut commit = InternalKeyEvent {
+                event_type: KeyEventType::CommitComposition,
+                ..Default::default()
+            };
+            commit.key_event.text = confirmed.into();
+            ui.window().dispatch_event(WindowEvent::internal(commit));
+            editor.poll().unwrap();
+        }
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: "Visible".into(),
+        });
+        editor.save().unwrap();
+        assert_eq!(editor.document.markdown, "中文Visible");
+        let after = draw();
+        assert!(after.iter().zip(before).filter(|(a, b)| **a != *b).count() > 60);
+        assert!(ui.get_caret().visible);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn markdown_view_and_split_edit_the_same_source() {
         use slint::Model;
         let host = Host::new();
