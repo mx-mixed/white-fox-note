@@ -1,6 +1,6 @@
 [package]
 name = "white-fox-note"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2024"
 rust-version = "1.95"
 description = "A Windows desktop sidebar for task labels and preset commands"
@@ -29,3 +29,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [build-dependencies]
 slint-build = "=1.19.1"
+winresource = { version = "0.1.34", default-features = false }

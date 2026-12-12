@@ -2,8 +2,12 @@ use crate::desktop::{cursor, wide};
 use std::{cell::Cell, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{CreateBitmap, DeleteObject},
+    Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    },
     UI::{
+        HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
         Shell::{
             DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
             NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
@@ -23,7 +27,7 @@ thread_local! {
 pub struct Tray {
     handle: HWND,
     icon: HICON,
-    display: Option<([u8; 3], String)>,
+    display: Option<([u8; 3], String, i32)>,
 }
 
 impl Tray {
@@ -42,15 +46,17 @@ impl Tray {
 
     pub fn update(&mut self, tone: [u8; 3], tip: String) {
         let restarted = RESTART.replace(false);
+        let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.handle)) }
+            .clamp(16, 128);
         if !restarted
             && self
                 .display
                 .as_ref()
-                .is_some_and(|(color, text)| *color == tone && *text == tip)
+                .is_some_and(|(color, text, px)| *color == tone && *text == tip && *px == size)
         {
             return;
         }
-        let icon = make_icon(tone);
+        let icon = make_icon(tone, size);
         let mut data = self.data();
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.uCallbackMessage = TRAY_MESSAGE;
@@ -72,7 +78,7 @@ impl Tray {
                 unsafe { DestroyIcon(self.icon) };
             }
             self.icon = icon;
-            self.display = Some((tone, tip));
+            self.display = Some((tone, tip, size));
         } else if !icon.is_null() {
             unsafe { DestroyIcon(icon) };
         }
@@ -120,36 +126,79 @@ unsafe extern "system" fn tray_proc(
     unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
-fn make_icon([red, green, blue]: [u8; 3]) -> HICON {
-    let mut pixels = [0u32; 256];
-    let color = u32::from_be_bytes([255, red, green, blue]);
-    for y in 1usize..15 {
-        for x in 1usize..15 {
-            let center = x.abs_diff(7).min(x.abs_diff(8)) + y.abs_diff(7).min(y.abs_diff(8));
-            if center < 11 {
-                pixels[y * 16 + x] = color;
-            }
-        }
-    }
-    for (x, y) in [(5, 9), (6, 9), (9, 9), (10, 9), (7, 5), (8, 5)] {
-        pixels[y * 16 + x] = 0xfffff8e2;
-    }
+fn make_icon(tone: [u8; 3], size: i32) -> HICON {
+    let Some(image) = crate::icon::pixels(size as u32) else {
+        return null_mut();
+    };
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     unsafe {
-        let bitmap = CreateBitmap(16, 16, 1, 32, pixels.as_ptr().cast());
-        let mask = CreateBitmap(16, 16, 1, 1, [0u8; 32].as_ptr().cast());
-        let icon = if bitmap.is_null() || mask.is_null() {
+        let mut pixels = null_mut();
+        let bitmap = CreateDIBSection(
+            null_mut(),
+            &info,
+            DIB_RGB_COLORS,
+            &mut pixels,
+            null_mut(),
+            0,
+        );
+        if bitmap.is_null() {
+            return null_mut();
+        }
+        let out = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), (size * size) as usize);
+        let center = size as f32 * 0.805;
+        let radius = size as f32 * 0.145;
+        for ((x, y, pixel), dst) in image.enumerate_pixels().zip(out) {
+            let distance = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
+            // Badge is a tray-only overlay. Keep the original fox and its alpha.
+            let [r, g, b, a] = if distance <= radius {
+                [tone[0], tone[1], tone[2], 255]
+            } else if distance <= radius + size as f32 / 18.0 {
+                [255, 255, 255, 255]
+            } else {
+                pixel.0
+            };
+            let premultiply = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+            *dst = u32::from_be_bytes([a, premultiply(r), premultiply(g), premultiply(b)]);
+        }
+        let mask_bits = vec![0u8; ((size + 15) / 16 * 2 * size) as usize];
+        let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast());
+        let icon = if mask.is_null() {
             null_mut()
         } else {
-            CreateIconIndirect(&ICONINFO {
+            let icon = CreateIconIndirect(&ICONINFO {
                 fIcon: 1,
                 hbmMask: mask,
                 hbmColor: bitmap,
                 ..Default::default()
-            })
+            });
+            DeleteObject(mask);
+            icon
         };
         DeleteObject(bitmap);
-        DeleteObject(mask);
         icon
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tray_icons_support_normal_and_scaled_desktops() {
+    for size in [16, 20, 24, 32, 48] {
+        let icon = make_icon([190, 79, 64], size);
+        assert!(!icon.is_null(), "failed to create {size}px icon");
+        unsafe {
+            DestroyIcon(icon);
+        }
     }
 }
 

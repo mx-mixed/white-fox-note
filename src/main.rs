@@ -4,6 +4,7 @@ mod alarm;
 mod background;
 mod config;
 mod desktop;
+mod icon;
 mod labels;
 mod manager;
 mod notes;
@@ -913,6 +914,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .select()?;
     let sidebar = Sidebar::new()?;
     let panel = Panel::new()?;
+    let logo = icon::window_icon();
+    sidebar.set_app_icon(logo.clone());
+    panel.set_app_icon(logo);
     panel.set_status_options(model(
         Status::ALL
             .into_iter()

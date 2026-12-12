@@ -7,27 +7,6 @@ import { LineEdit, ScrollView } from "std-widgets.slint";
 import { MarkdownEditor, MdBlockView, MdRun, MdDeco, MdCaret, MdSelRect, MdTheme, MdImage, MdLinkPopup, MdMenuItem } from "markdown/markdown_editor.slint";
 
 export struct LabelRow { id: string, title: string, status: string, tone: color, palette: int, alarm: bool, hidden: bool }
-component FoxMark inherits Rectangle {
-    width: 32px;
-    height: 32px;
-    border-radius: 9px;
-    background: #ffdf78;
-    Path {
-        x: 6px; y: 5px;
-        width: 20px; height: 22px;
-        viewbox-width: 20; viewbox-height: 22;
-        fill: #252520;
-        commands: "M 1 2 L 7 6 L 13 6 L 19 2 L 18 13 L 10 20 L 2 13 Z";
-    }
-    Path {
-        x: 6px; y: 5px;
-        width: 20px; height: 22px;
-        viewbox-width: 20; viewbox-height: 22;
-        fill: #fffaeb;
-        commands: "M 4 10 L 9 13 L 7 15 L 4 13 Z M 16 10 L 11 13 L 13 15 L 16 13 Z";
-    }
-}
-
 component IconButton inherits Tap {
     in property <string> icon;
     in property <string> glyph;
@@ -381,6 +360,8 @@ component NewLabelOption inherits Tap {
 }
 
 export component Sidebar inherits Window {
+    in property <image> app-icon;
+    icon: root.app-icon;
     title: "白狐标签";
     no-frame: true;
     always-on-top: true;
@@ -458,7 +439,10 @@ export component Sidebar inherits Window {
         x: 0px; y: 0px; width: parent.width; height: 56px; background: #ffffffb8;
     }
     TouchArea { clicked => { root.dismiss-panel(); } }
-    FoxMark { x: 12px; y: 12px; }
+    Image {
+        x: 10px; y: 10px; width: 36px; height: 36px;
+        source: root.app-icon; image-fit: contain;
+    }
     HorizontalLayout {
         x: parent.width - 163px; y: 13px; width: 147px; height: 30px; spacing: 3px;
         ToolbarIcon { width: 27px; height: 30px; ink: root.toolbar-ink; glyph: Glyph.menu; label: "菜单（备用）"; hint(text) => { root.hint = text; } }
@@ -832,6 +816,8 @@ component ColorPicker inherits HorizontalLayout {
 }
 
 export component Panel inherits Window {
+    in property <image> app-icon;
+    icon: root.app-icon;
     out property <bool> md-visible: root.note && (!root.editing || root.markdown-mode != 0);
     out property <length> note-body-top: root.editing ? 144px : 76px;
     private property <length> md-top: root.editing && root.markdown-mode == 2
