@@ -408,7 +408,7 @@ impl Raise {
     }
 }
 
-fn http_url(text: &str) -> Option<url::Url> {
+pub(crate) fn http_url(text: &str) -> Option<url::Url> {
     let url = url::Url::parse(text).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.host().is_some()

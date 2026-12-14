@@ -129,6 +129,59 @@ Windows 10 / 11 x64 桌面侧栏。界面使用 Rust 和 Slint，右侧保留为
 
 所需任务可以按任意顺序执行，成功记录保留到该标签下一次定时重置。重跑所需任务时会清除该任务上一轮的成功记录，改用新结果。修改任务命令、参数、工作目录、运行方式或完成时机后，需要用新配置重新完成该任务。已经标为「已完成」的标签可手动切回其他状态。
 
+### 任务日程和 HTTP 报警
+
+右键任务标签 → 编辑 → 点开具体任务 → 报警设置。日程和 HTTP 监测可以单独使用，也能同时开启。点「保存任务」后生效。报警时详情显示原因，任务变红闪烁，托盘和导航沿用原有提醒。在「提醒方式」里可以关闭标签跟随，或开启全屏红色泛光与限时响铃。
+
+**日程**使用本地时间，每行填一条五段 crontab。比如 `0 14 * * MON` 和 `24 16 * * TUE` 分别在周一 14:00、周二 16:24 检查。日程只检查这项任务，不会自动运行命令。清空后保存可取消日程。
+
+- 从保存后的第一个匹配分钟开始检查。尚未运行、仍在运行或失败都会报警。任务按自己的完成时机成功后解除，插件上报 `done` 也算完成。手动把标签切到「已完成」不会代替任务成功。
+- 同一轮内已完成的任务无需在每个检查点重复完成。可以在标签的「重置计划」里设置下一轮何时开始。标签重置会解除上一轮日程报警，同一分钟先重置再检查。重启或休眠唤醒时，会补查本轮内错过的日程。已通过的检查点不会因为重跑而重复报警。
+
+**HTTP 监测**在保存或启动白狐后自动轮询，无需先运行任务。关闭「定时请求接口」并保存会暂停轮询，保留上次保存的接口配置（`enabled: false`）。GET、POST 都可以传查询参数和请求头，POST 还可以传 JSON 请求体。只填写允许定期重复调用的接口。请求配置随任务明文保存在本机 `labels.json`，分享配置前请移除凭据。
+
+在「Rhai 报警条件」里写一个返回布尔值的表达式，或定义 `fn alarm(json)`。变量 `json` 是解析后的响应内容。`true` 立即报警，`false` 自动解除当前接口报警。比如收到 `{"data":{"state":"paused","backlog":12}}` 时，可直接写 `json.data.state == "paused"`，或组合多个条件。
+
+```rhai
+fn alarm(json) {
+    let data = json.data;
+    data.state == "paused" || data.backlog > 100
+}
+```
+
+默认每 30 秒请求一次，10 秒超时，连续失败 3 次报警。连接失败、超时、非 2xx、超过 1 MiB、无效 JSON 或规则计算失败都计为检查失败。任何有效布尔结果都清零失败计数。网络恢复后若规则仍返回 `true`，报警会保留。接口恢复不会清除日程或 stdio 插件的报警。移入垃圾箱会停止监测。
+
+手动配置时，将下面的任务对象放入标签的 `tasks` 数组。将示例程序和接口换成自己的地址。仅需日程时省略 `http_monitor`，仅需接口时省略 `alarm_cron`。旧配置无需修改。
+
+```json
+{
+  "id": "daily-report",
+  "title": "提交日报",
+  "program": "powershell.exe",
+  "args": ["-NoProfile", "-File", "C:\\scripts\\daily.ps1"],
+  "alarm_cron": ["0 14 * * MON", "24 16 * * TUE"],
+  "http_monitor": {
+    "url": "https://example.com/api/status",
+    "method": "POST",
+    "params": {"team": "office"},
+    "headers": {"Accept": "application/json"},
+    "body": {"task_id": 42},
+    "interval_secs": 15,
+    "timeout_secs": 5,
+    "failure_threshold": 3,
+    "rhai": "json.data.state == \"paused\""
+  },
+  "alarm": {
+    "follow_label": true,
+    "screen_glow": false,
+    "sound": true,
+    "sound_duration_ms": 3000
+  }
+}
+```
+
+`alarm_cron` 也可直接填一条字符串。间隔范围 1–86400 秒，超时 1–300 秒，连续失败阈值 1–1000 次。同一监测不会并发请求，HTTP 重定向不跟随。Rhai 规则最多 8 KiB，限制运算次数和递归深度，不加载外部脚本。任务级 `alarm` 控制日程和接口提醒，未设置时沿用 `plugin.alarm` 或默认值。插件自己发出的报警仍按 `plugin.alarm` 配置。
+
 ### 动态任务参数
 
 在 `labels.json` 里添加与 `labels` 同级的 `variables`。示例配置提供 `today` 和 `yesterday`，使用本机日期，输出格式为 `yyyy-MM-dd`。把下面这项加到对应标签的 `tasks` 中，即可在运行脚本时传入昨天的日期。

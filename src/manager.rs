@@ -1,5 +1,5 @@
 mod label_menu;
-mod task_editor;
+pub(crate) mod task_editor;
 
 use crate::{
     App, LabelPreview, Status,
@@ -590,6 +590,8 @@ impl App {
         self.plugins.retain(|(key, _), _| key != id);
         self.results.retain(|(key, _), _| key != id);
         self.prefs.forget_label(id);
+        self.monitors
+            .sync(&self.config, &self.prefs, Instant::now());
         self.refresh();
         let preferences = self.write_preferences();
         if let Some(path) = note {
@@ -882,10 +884,7 @@ impl App {
         for (_, _, status) in &active {
             counts[*status as usize] += 1;
         }
-        let alarm = self
-            .plugins
-            .iter()
-            .any(|((id, _), run)| !self.prefs.labels.trash.contains(id) && run.alarm.is_some());
+        let alarm = self.active_alarms().next().is_some();
         let color = if alarm || counts[3] != 0 {
             [190, 79, 64]
         } else if counts[1] != 0 {

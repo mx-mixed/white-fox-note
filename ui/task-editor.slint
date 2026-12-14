@@ -144,14 +144,108 @@ component Field inherits Rectangle {
     }
 }
 
+component JsonField inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in-out property <string> value <=> editor.text;
+    height: 82px;
+    Caption { x: 0px; y: 0px; width: parent.width * 0.5; height: 17px; text: root.label; }
+    Caption {
+        x: parent.width * 0.5 + 4px; y: 0px; width: parent.width - self.x; height: 17px;
+        text: root.hint; horizontal-alignment: right;
+    }
+    editor := TextEdit {
+        y: 21px; height: parent.height - self.y; width: parent.width;
+        accessible-label: root.label;
+    }
+}
+
+component AlarmFields inherits Rectangle {
+    in-out property <TaskForm> form;
+    private property <int> tab: 0;
+    pure callback next-alarm(string) -> string;
+    Segments {
+        x: 16px; width: parent.width - 32px; y: 10px;
+        options: ["日程", "HTTP 监测", "提醒方式"]; selected: root.tab;
+        choose(i) => { root.tab = i; }
+    }
+    ScrollView {
+        y: 47px; height: max(0px, parent.height - self.y);
+        content-width: self.visible-width;
+        content-height: fields.preferred-height;
+        changed content-height => { self.content-y = max(min(self.content-y, 0px), min(0px, self.visible-height - self.content-height)); }
+        fields := VerticalLayout {
+            width: parent.width; alignment: start;
+            padding-left: 17px; padding-right: 17px;
+            padding-top: 9px; padding-bottom: 9px; spacing: 9px;
+            if root.tab == 0: JsonField {
+                label: "未完成报警 · 每行一条 cron";
+                hint: root.next-alarm(root.form.alarm-cron);
+                height: 114px; value <=> root.form.alarm-cron;
+            }
+            if root.tab == 0: HorizontalLayout {
+                spacing: 8px; height: 30px;
+                Action {
+                    compact: true; label: "工作日 18:00";
+                    clicked => { root.form.alarm-cron += (root.form.alarm-cron == "" ? "" : "\n") + "0 18 * * MON-FRI"; }
+                }
+                Action {
+                    compact: true; label: "每天 22:00";
+                    clicked => { root.form.alarm-cron += (root.form.alarm-cron == "" ? "" : "\n") + "0 22 * * *"; }
+                }
+                Action {
+                    compact: true; label: "清空"; width: 59px; enabled: root.form.alarm-cron != "";
+                    clicked => { root.form.alarm-cron = ""; }
+                }
+            }
+            if root.tab == 1: ToggleRow { label: "定时请求接口"; checked <=> root.form.monitor-enabled; }
+            if root.tab == 1 && root.form.monitor-enabled: VerticalLayout {
+                spacing: 10px;
+                HorizontalLayout {
+                    height: 34px; spacing: 7px;
+                    Segments {
+                        width: 101px; options: ["GET", "POST"]; selected: root.form.post ? 1 : 0;
+                        choose(i) => { root.form.post = i == 1; }
+                    }
+                    Entry { label: "接口地址"; placeholder: "https://"; value <=> root.form.url; }
+                }
+                HorizontalLayout {
+                    height: 55px; spacing: 8px;
+                    Field { label: "间隔（秒）"; value <=> root.form.interval; }
+                    Field { label: "超时（秒）"; value <=> root.form.timeout; }
+                    Field { label: "连续失败（次）"; value <=> root.form.threshold; }
+                }
+                JsonField {
+                    label: "Rhai 报警条件"; hint: "true 报警 · false 解除";
+                    height: 91px; value <=> root.form.rule;
+                }
+                Field { label: "查询参数"; hint: "JSON · 可选"; placeholder: "{\"id\": 42}"; value <=> root.form.params; }
+                if root.form.post: JsonField { label: "请求体"; hint: "JSON · 可选"; value <=> root.form.body; }
+                JsonField { label: "请求头"; hint: "JSON · 可选"; value <=> root.form.headers; }
+            }
+            if root.tab == 2: ToggleRow { label: "标签跟随闪烁"; checked <=> root.form.follow-label; }
+            if root.tab == 2: ToggleRow { label: "全屏红色泛光"; checked <=> root.form.glow; }
+            if root.tab == 2: ToggleRow { label: "报警声"; checked <=> root.form.sound; }
+            if root.tab == 2 && root.form.sound: Field { label: "响铃时长（毫秒）"; value <=> root.form.duration-ms; }
+        }
+    }
+}
+
 export component TaskFields inherits Rectangle {
     in-out property <TaskForm> form;
     in property <bool> selected-mode;
     callback browse(bool);
     callback save();
     callback cancel();
+    pure callback next-alarm(string) -> string;
+    private property <bool> alarms: false;
     background: white;
-    ScrollView {
+    if root.alarms: AlarmFields {
+        y: 0px; height: max(0px, parent.height - actions.height);
+        form <=> root.form;
+        next-alarm(text) => { return root.next-alarm(text); }
+    }
+    if !root.alarms: ScrollView {
         y: 0px;
         height: max(0px, parent.height - actions.height);
         content-width: self.visible-width;
@@ -196,6 +290,12 @@ export component TaskFields inherits Rectangle {
     actions := Rectangle {
         height: 59px; y: parent.height - self.height;
         Rectangle { y: 0px; height: 1px; background: Style.line; }
+        Action {
+            x: 17px; y: 11px; width: 99px;
+            glyph: root.alarms ? Glyph.back : Glyph.clock;
+            label: root.alarms ? "执行设置" : "报警设置";
+            clicked => { root.alarms = !root.alarms; }
+        }
         Action {
             x: parent.width - 190px; y: 11px; width: 68px; label: "取消";
             clicked => { root.cancel(); }

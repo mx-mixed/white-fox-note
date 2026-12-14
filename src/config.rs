@@ -203,6 +203,9 @@ pub struct Task {
     #[serde(default)]
     pub complete_on: CompleteOn,
     pub plugin: Option<PluginOptions>,
+    pub alarm_cron: Option<reset::Schedules>,
+    pub http_monitor: Option<crate::monitor::HttpMonitor>,
+    pub alarm: Option<AlarmOptions>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -211,7 +214,7 @@ pub struct PluginOptions {
     pub alarm: AlarmOptions,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AlarmOptions {
     pub follow_label: bool,
@@ -240,6 +243,16 @@ pub enum CompleteOn {
 }
 
 impl Task {
+    pub fn alarm_options(&self) -> AlarmOptions {
+        self.alarm
+            .or_else(|| self.plugin.as_ref().map(|plugin| plugin.alarm))
+            .unwrap_or_default()
+    }
+
+    fn tracked_by(&self, label: &Label) -> bool {
+        label.requires(&self.id) || self.alarm_cron.is_some()
+    }
+
     fn same_invocation(&self, other: &Self) -> bool {
         self.id == other.id
             && self.program == other.program
@@ -277,6 +290,12 @@ impl Task {
     }
 }
 
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct Deadline {
+    period: reset::Period,
+    overdue: bool,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -288,6 +307,8 @@ pub struct Preferences {
     task_completions: HashMap<String, HashMap<String, String>>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     reset_periods: HashMap<String, reset::Period>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    deadlines: HashMap<String, HashMap<String, Deadline>>,
 }
 
 impl Preferences {
@@ -298,6 +319,7 @@ impl Preferences {
         self.statuses.remove(id);
         self.task_completions.remove(id);
         self.reset_periods.remove(id);
+        self.deadlines.remove(id);
     }
 
     pub fn apply_scheduled_resets<Tz: TimeZone>(
@@ -340,12 +362,58 @@ impl Preferences {
     }
 
     pub fn task_completed(&self, label: &Label, task: &Task) -> bool {
-        label.requires(&task.id)
+        task.tracked_by(label)
             && self
                 .task_completions
                 .get(&label.id)
                 .and_then(|tasks| tasks.get(&task.id))
                 .is_some_and(|key| key == &task.completion_key())
+    }
+
+    pub fn overdue_since(&self, label: &str, task: &str) -> Option<i64> {
+        self.deadlines
+            .get(label)
+            .and_then(|tasks| tasks.get(task))
+            .filter(|d| d.overdue)
+            .map(|d| d.period.boundary)
+    }
+
+    // Evaluate each boundary once. Restarting, retrying a completed task, or
+    // waking from sleep must not replay a deadline that was already satisfied.
+    pub fn check_deadlines<Tz: TimeZone>(&mut self, config: &Config, now: &DateTime<Tz>) -> bool {
+        let mut next = HashMap::new();
+        for label in &config.labels {
+            if self.labels.trash.contains(&label.id) {
+                continue;
+            }
+            let mut deadlines = HashMap::new();
+            for task in &label.tasks {
+                let Some(period) = task.alarm_cron.as_ref().and_then(|s| s.period_at(now)) else {
+                    continue;
+                };
+                let previous = self
+                    .deadlines
+                    .get(&label.id)
+                    .and_then(|tasks| tasks.get(&task.id));
+                let in_period = self
+                    .reset_periods
+                    .get(&label.id)
+                    .is_none_or(|reset| period.boundary >= reset.boundary);
+                let due = match previous {
+                    Some(old) if old.period == period => old.overdue,
+                    Some(old) if period.elapsed_since(&old.period) => true,
+                    _ => period.boundary.div_euclid(60) == now.timestamp().div_euclid(60),
+                };
+                let overdue = in_period && due && !self.task_completed(label, task);
+                deadlines.insert(task.id.clone(), Deadline { period, overdue });
+            }
+            if !deadlines.is_empty() {
+                next.insert(label.id.clone(), deadlines);
+            }
+        }
+        let changed = next != self.deadlines;
+        self.deadlines = next;
+        changed
     }
 
     pub fn completion_met(&self, label: &Label) -> bool {
@@ -360,8 +428,10 @@ impl Preferences {
     }
 
     pub fn record_completion(&mut self, label: &Label, task: &Task, complete: bool) -> bool {
-        let Some(required) = label.required_tasks().find(|required| {
-            required.same_invocation(task) && required.complete_on == task.complete_on
+        let Some(required) = label.tasks.iter().find(|required| {
+            required.tracked_by(label)
+                && required.same_invocation(task)
+                && required.complete_on == task.complete_on
         }) else {
             return false;
         };
@@ -375,8 +445,13 @@ impl Preferences {
             }
             return changed;
         }
+        let cleared = self
+            .deadlines
+            .get_mut(&label.id)
+            .and_then(|tasks| tasks.get_mut(&task.id))
+            .is_some_and(|d| std::mem::take(&mut d.overdue));
         if self.task_completed(label, required) {
-            return false;
+            return cleared;
         }
         self.task_completions
             .entry(label.id.clone())
@@ -400,9 +475,9 @@ impl Preferences {
             };
             let size = completed.len();
             completed.retain(|id, key| {
-                label
-                    .required_tasks()
-                    .any(|task| task.id == *id && task.completion_key() == *key)
+                label.tasks.iter().any(|task| {
+                    task.id == *id && task.tracked_by(label) && task.completion_key() == *key
+                })
             });
             changed |= completed.len() != size;
             !completed.is_empty()
@@ -478,6 +553,11 @@ impl Config {
                 check_id(&mut tasks, &task.id)?;
                 check_text(&task.title, "任务标题")?;
                 check_text(&task.program, "任务程序")?;
+                if let Some(monitor) = &task.http_monitor {
+                    monitor
+                        .validate()
+                        .map_err(|error| io::Error::other(format!("{} · {error}", task.title)))?;
+                }
                 if task.plugin.is_some() && task.fit_work_area {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,

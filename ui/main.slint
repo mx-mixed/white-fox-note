@@ -910,6 +910,7 @@ export component Panel inherits Window {
     callback edit-task(string);
     callback cancel-task();
     callback save-task(TaskForm);
+    pure callback next-alarm(string) -> string;
     callback browse-task(bool);
     callback change-completion(int, int);
     callback show-plan(bool);
@@ -1120,7 +1121,7 @@ export component Panel inherits Window {
                         title: task.title;
                         alarm: task.alarm;
                         blink: root.blink;
-                        accessory: task.alarm ? "报警 · " + task.state
+                        accessory: task.alarm ? (task.state == "" ? "报警" : "报警 · " + task.state)
                             : (task.running ? (task.plugin ? task.state : "运行中")
                                 : (task.state == "" ? "运行" : task.state + " · 重跑"));
                         accessory-color: task.alarm ? #6e1a20 : task.tone;
@@ -1131,6 +1132,10 @@ export component Panel inherits Window {
                         icon: "≡"; label: "查看运行结果";
                         clicked => { root.show-result(i); }
                     }
+                }
+                if task.monitor-message != "": Text {
+                    text: task.monitor-message; color: task.alarm ? #9d2930 : #8a5e23;
+                    font-size: 12px; height: 19px; overflow: elide;
                 }
                 if task.controls.length > 0: PluginControls {
                     items: task.controls;
@@ -1195,6 +1200,7 @@ export component Panel inherits Window {
         height: max(0px, parent.height - self.y - (root.note-error != "" && !root.plan-open ? 35px : 1px));
         if root.task-form-open: TaskFields {
             form <=> root.task-form;
+            next-alarm(text) => { return root.next-alarm(text); }
             selected-mode: root.completion-mode == 2;
             browse(folder) => { root.browse-task(folder); }
             save => { root.save-task(root.task-form); }

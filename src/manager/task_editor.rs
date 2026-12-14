@@ -1,10 +1,138 @@
 use super::*;
 use crate::{
     CronRow, TaskForm,
-    config::{CompleteOn, CompletionRule, Label},
+    config::{AlarmOptions, CompleteOn, CompletionRule, Label, Task},
+    monitor::{HttpMonitor, Method},
     notes, reset,
 };
 use chrono::Datelike;
+
+fn load_alarm_form(form: &mut TaskForm, task: Option<&Task>) {
+    let options = task.map(Task::alarm_options).unwrap_or_default();
+    form.alarm_cron = task
+        .and_then(|task| task.alarm_cron.as_ref())
+        .map(|s| {
+            s.entries()
+                .iter()
+                .map(reset::Schedule::expression)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+        .into();
+    form.follow_label = options.follow_label;
+    form.glow = options.screen_glow;
+    form.sound = options.sound;
+    form.duration_ms = options.sound_duration_ms.to_string().into();
+    let monitor = task.and_then(|task| task.http_monitor.as_ref());
+    form.monitor_enabled = monitor.is_some_and(|spec| spec.enabled);
+    let defaults = HttpMonitor::default();
+    let monitor = monitor.unwrap_or(&defaults);
+    form.post = monitor.method == Method::Post;
+    form.url = monitor.url.as_str().into();
+    if !monitor.params.is_empty() {
+        form.params = json!(monitor.params).to_string().into();
+    }
+    if !monitor.headers.is_empty() {
+        form.headers = json!(monitor.headers).to_string().into();
+    }
+    if let Some(body) = &monitor.body {
+        form.body = body.to_string().into();
+    }
+    form.interval = monitor.interval_secs.to_string().into();
+    form.timeout = monitor.timeout_secs.to_string().into();
+    form.threshold = monitor.failure_threshold.to_string().into();
+    form.rule = monitor.rhai.as_str().into();
+}
+
+fn save_alarm_form(task: &mut Value, form: &TaskForm) -> io::Result<()> {
+    let number = |input: &str, name: &str| {
+        input
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| io::Error::other(format!("{name}需要填写整数")))
+    };
+    let object = |text: &str| {
+        if text.trim().is_empty() {
+            "{}".to_owned()
+        } else {
+            text.trim().to_owned()
+        }
+    };
+    let mut schedules = Vec::new();
+    for (i, line) in form.alarm_cron.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = reset::Schedule::parse(line)
+            .map_err(|_| io::Error::other(format!("第 {} 行日程需要有效的五段 crontab", i + 1)))?;
+        if !schedules.contains(&entry.expression().to_owned()) {
+            schedules.push(entry.expression().to_owned());
+        }
+    }
+    let fields = task
+        .as_object_mut()
+        .ok_or_else(|| io::Error::other("任务配置无效"))?;
+    if schedules.is_empty() {
+        fields.remove("alarm_cron");
+    } else {
+        fields.insert(
+            "alarm_cron".into(),
+            if schedules.len() == 1 {
+                json!(schedules[0])
+            } else {
+                json!(schedules)
+            },
+        );
+    }
+    if form.monitor_enabled {
+        let monitor = HttpMonitor {
+            enabled: true,
+            url: form.url.trim().into(),
+            method: if form.post { Method::Post } else { Method::Get },
+            params: serde_json::from_str(&object(&form.params))
+                .map_err(|_| io::Error::other("查询参数需要 JSON 对象"))?,
+            headers: serde_json::from_str(&object(&form.headers))
+                .map_err(|_| io::Error::other("请求头需要 JSON 对象，值为字符串"))?,
+            body: if form.post && !form.body.trim().is_empty() {
+                Some(
+                    serde_json::from_str(&form.body)
+                        .map_err(|_| io::Error::other("请求体需要有效的 JSON"))?,
+                )
+            } else {
+                None
+            },
+            interval_secs: number(&form.interval, "轮询间隔")?,
+            timeout_secs: number(&form.timeout, "超时")?,
+            failure_threshold: number(&form.threshold, "连续失败次数")?,
+            rhai: form.rule.trim().into(),
+        };
+        fields.insert("http_monitor".into(), json!(monitor));
+    } else if let Some(Value::Object(saved)) = fields.get_mut("http_monitor") {
+        // Pausing keeps the last validated request, not an unfinished edit.
+        saved.insert("enabled".into(), json!(false));
+    }
+    if !schedules.is_empty() || form.monitor_enabled || fields.contains_key("alarm") {
+        let duration = if form.sound {
+            number(&form.duration_ms, "响铃时长")?
+        } else {
+            form.duration_ms.parse().unwrap_or(3000)
+        };
+        if form.sound && duration == 0 {
+            return Err(io::Error::other("响铃时长需大于 0 毫秒"));
+        }
+        fields.insert(
+            "alarm".into(),
+            json!(AlarmOptions {
+                follow_label: form.follow_label,
+                screen_glow: form.glow,
+                sound: form.sound,
+                sound_duration_ms: duration
+            }),
+        );
+    }
+    Ok(())
+}
 
 impl App {
     fn editable_task_label(&self) -> Option<&Label> {
@@ -59,12 +187,13 @@ impl App {
         let Some(label) = self.editable_task_label() else {
             return;
         };
-        let form = if id.is_empty() {
+        let current = label.tasks.iter().find(|task| task.id == id);
+        let mut form = if id.is_empty() {
             TaskForm {
                 counts: true,
                 ..Default::default()
             }
-        } else if let Some(task) = label.tasks.iter().find(|task| task.id == id) {
+        } else if let Some(task) = current {
             TaskForm {
                 title: task.title.as_str().into(),
                 program: task.program.as_str().into(),
@@ -78,10 +207,12 @@ impl App {
                 update_status: task.update_status,
                 complete_on_start: task.complete_on == CompleteOn::Start,
                 counts: label.required_tasks().any(|task| task.id == id),
+                ..Default::default()
             }
         } else {
             return;
         };
+        load_alarm_form(&mut form, current);
         self.workspace.task_being_edited = Some(id.to_owned());
         self.panel.set_creating_task(id.is_empty());
         self.panel.set_task_form(form);
@@ -153,6 +284,7 @@ impl App {
                 .ok_or_else(|| io::Error::other("找不到此任务"))?;
             task["title"] = json!(form.title.trim());
             task["program"] = json!(form.program.trim());
+            save_alarm_form(task, &form)?;
             let existing: Vec<String> = task["args"]
                 .as_array()
                 .into_iter()
@@ -193,7 +325,11 @@ impl App {
         if result.is_ok() {
             self.cancel_task_edit();
             self.prefs.prune_completions(&self.config);
+            self.reconcile_monitored_tasks();
+            self.checked_reset_minute = None;
+            self.check_scheduled_resets();
             self.save_preferences();
+            self.refresh();
         }
         self.note_result(result);
     }
@@ -278,12 +414,29 @@ impl App {
                 _ => json!(entries),
             };
             self.edit_label_property(&id, "reset_cron", value)?;
+            self.check_scheduled_resets();
             self.load_task_settings();
             self.panel.set_plan_open(false);
             Ok(())
         })();
         self.note_result(result);
     }
+}
+
+pub(crate) fn next_alarm(text: &str) -> slint::SharedString {
+    let now = Local::now();
+    let mut dates = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(schedule) = reset::Schedule::parse(line) else {
+            return "检查 crontab".into();
+        };
+        dates.extend(schedule.next(&now));
+    }
+    dates
+        .into_iter()
+        .min()
+        .map(|d| format!("下次 {}", d.format("%m-%d %H:%M")).into())
+        .unwrap_or_default()
 }
 
 fn cron_row(expression: &str) -> CronRow {

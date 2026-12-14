@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 
 const MIDNIGHT: &str = "0 0 * * *";
 
+#[derive(Clone)]
 pub struct Schedule {
     expression: String,
     cron: Cron,
@@ -53,11 +54,11 @@ impl Schedule {
 impl<'de> Deserialize<'de> for Schedule {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let input = String::deserialize(deserializer)?;
-        Self::parse(&input).map_err(|err| de::Error::custom(format!("reset_cron：{err}")))
+        Self::parse(&input).map_err(de::Error::custom)
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub enum Schedules {
     One(Schedule),
@@ -97,7 +98,7 @@ impl Schedules {
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 pub struct Period {
     expression: String,
-    boundary: i64,
+    pub(crate) boundary: i64,
 }
 
 impl Period {

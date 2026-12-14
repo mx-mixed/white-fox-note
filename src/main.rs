@@ -7,6 +7,7 @@ mod desktop;
 mod icon;
 mod labels;
 mod manager;
+mod monitor;
 mod notes;
 mod plugin;
 mod reset;
@@ -54,6 +55,7 @@ struct App {
     results: HashMap<TaskKey, (Task, TaskState)>,
     task_events: (Sender<TaskResult>, Receiver<TaskResult>),
     plugins: HashMap<TaskKey, plugin::Run>,
+    monitors: monitor::Monitors,
     effects: alarm::Effects,
     clock: Instant,
     checked_reset_minute: Option<i64>,
@@ -116,6 +118,7 @@ impl App {
                     .map(|task| {
                         i32::from(task.buttons.row_count() > 0) * 42
                             + task.control_rows * 36
+                            + i32::from(!task.monitor_message.is_empty()) * 24
                             + i32::from(task.control_columns > 3) * 13
                             + [&task.alarm_result, &task.control_result]
                                 .into_iter()
@@ -186,11 +189,14 @@ impl App {
             .replace(now.date_naive())
             .is_some_and(|day| day != now.date_naive());
         let (changed, reset) = self.prefs.apply_scheduled_resets(&self.config, now);
-        if changed {
+        let deadlines_changed = self.prefs.check_deadlines(&self.config, now);
+        self.monitors
+            .sync(&self.config, &self.prefs, Instant::now());
+        if changed || deadlines_changed {
             self.save_preferences();
         }
         if reset.is_empty() {
-            if day_changed {
+            if day_changed || deadlines_changed {
                 self.refresh();
             }
             return;
@@ -224,10 +230,30 @@ impl App {
         self.refresh();
     }
 
+    fn active_alarms(&self) -> impl Iterator<Item = (&str, config::AlarmOptions, Instant)> {
+        let plugin_alarms = self.plugins.iter().filter_map(|((label, _), run)| {
+            let alarm = run.alarm.as_ref()?;
+            Some((
+                label.as_str(),
+                run.task.plugin.as_ref()?.alarm,
+                alarm.raised_at,
+            ))
+        });
+        plugin_alarms
+            .chain(self.monitors.active())
+            .filter(|(label, _, _)| {
+                !self.prefs.labels.trash.contains(*label)
+                    && self
+                        .config
+                        .label(label)
+                        .is_some_and(|label| label.kind == config::LabelKind::Task)
+            })
+    }
+
     fn tick_plugins(&mut self) {
         let now = Instant::now();
         let mut changed = false;
-        let mut flags = (false, false);
+        let mut recorded = false;
         let mut status_changes = HashMap::new();
         let mut completion_changes = HashSet::new();
         for ((label_id, _), run) in &mut self.plugins {
@@ -245,14 +271,16 @@ impl App {
             if run.label_state_current
                 && (!was_current || previous != run.state || was_running && !run.running())
             {
-                if label.complete_when.is_some() {
-                    if self
-                        .prefs
-                        .record_completion(label, &run.task, run.state == Status::Done)
-                    {
+                if self
+                    .prefs
+                    .record_completion(label, &run.task, run.state == Status::Done)
+                {
+                    recorded = true;
+                    if label.requires(&run.task.id) {
                         completion_changes.insert(label_id);
                     }
-                } else if run.task.update_status {
+                }
+                if label.complete_when.is_none() && run.task.update_status {
                     let priority = |state| match state {
                         Status::Failed => 3,
                         Status::Working => 2,
@@ -265,16 +293,8 @@ impl App {
                     }
                 }
             }
-            if !self.prefs.labels.trash.contains(label_id)
-                && let (Some(alarm), Some(options)) = (&run.alarm, &run.task.plugin)
-            {
-                flags.0 |= options.alarm.screen_glow;
-                flags.1 |= options.alarm.sound
-                    && now.saturating_duration_since(alarm.raised_at)
-                        < Duration::from_millis(options.alarm.sound_duration_ms.into());
-            }
         }
-        if !completion_changes.is_empty() || !status_changes.is_empty() {
+        if recorded || !status_changes.is_empty() {
             for id in completion_changes {
                 if let Some(label) = self.config.label(id) {
                     self.prefs.mark_label_complete(label);
@@ -284,6 +304,16 @@ impl App {
                 self.prefs.statuses.insert(id, state);
             }
             self.save_preferences();
+            self.monitors.sync(&self.config, &self.prefs, now);
+            changed = true;
+        }
+        changed |= self.monitors.tick(now);
+        let mut flags = (false, false);
+        for (_, alarm, raised) in self.active_alarms() {
+            flags.0 |= alarm.screen_glow;
+            flags.1 |= alarm.sound
+                && now.saturating_duration_since(raised)
+                    < Duration::from_millis(alarm.sound_duration_ms.into());
         }
         let blink = self.clock.elapsed().as_millis() % 900 < 450;
         self.sidebar.set_blink(blink);
@@ -351,6 +381,10 @@ impl App {
 
     fn refresh_label_rows(&self) {
         let today = Local::now().date_naive();
+        let flashing = self
+            .active_alarms()
+            .filter_map(|(id, alarm, _)| alarm.follow_label.then_some(id))
+            .collect::<HashSet<_>>();
         let rows = self
             .visible_labels(today)
             .map(|label| {
@@ -362,16 +396,7 @@ impl App {
                     tone: status.color(),
                     palette: label.color as i32,
                     hidden: self.prefs.labels.hidden(&label.id, today),
-                    alarm: label.kind == config::LabelKind::Task
-                        && self.plugins.iter().any(|((id, _), run)| {
-                            id == &label.id
-                                && run.alarm.is_some()
-                                && run
-                                    .task
-                                    .plugin
-                                    .as_ref()
-                                    .is_some_and(|options| options.alarm.follow_label)
-                        }),
+                    alarm: flashing.contains(label.id.as_str()),
                 }
             })
             .collect::<Vec<_>>();
@@ -400,14 +425,7 @@ impl App {
             matches!(
                 self.workspace.page,
                 labels::Page::Notes | labels::Page::Trash
-            ) && self.plugins.iter().any(|((id, _), run)| {
-                !self.prefs.labels.trash.contains(id)
-                    && self
-                        .config
-                        .label(id)
-                        .is_some_and(|label| label.kind == config::LabelKind::Task)
-                    && run.alarm.is_some()
-            }),
+            ) && self.active_alarms().next().is_some(),
         );
         self.panel.set_auto_hide(self.prefs.auto_hide);
         self.panel.set_pinned(self.workspace.panel_pinned());
@@ -442,9 +460,12 @@ impl App {
             .enumerate()
             .map(|(index, task)| {
                 let key = (label.id.clone(), task.id.clone());
+                let (alarm, message) = self.monitors.task(&key);
                 let mut row = TaskRow {
                     id: task.id.as_str().into(),
                     title: task.title.as_str().into(),
+                    alarm,
+                    monitor_message: message.into(),
                     ..Default::default()
                 };
                 if self.workspace.editing {
@@ -457,9 +478,14 @@ impl App {
                     row.counts = label.requires(&task.id);
                 }
                 if let Some(run) = self.plugins.get(&key) {
+                    let state = if run.label_state_current {
+                        run.state
+                    } else {
+                        Status::Pending
+                    };
                     let mut row = TaskRow {
-                        state: run.state.name().into(),
-                        tone: run.state.color(),
+                        state: state.name().into(),
+                        tone: state.color(),
                         running: run.running(),
                         plugin: true,
                         has_result: run.error.is_some(),
@@ -719,12 +745,11 @@ impl App {
             let ok = outcome.ok;
             self.results
                 .insert(key, (preset.clone(), TaskState::Finished(outcome)));
-            if let Some(label) = self.config.label(&label_id)
-                && label.complete_when.is_some()
-            {
-                if self.prefs.record_completion(label, &task, ok) {
+            let label = self.config.label(&label_id).unwrap();
+            let recorded = self.prefs.record_completion(label, &task, ok);
+            if label.complete_when.is_some() {
+                if recorded && label.requires(&task.id) {
                     self.prefs.mark_label_complete(label);
-                    self.save_preferences();
                 }
             } else if update_status {
                 let failure = self.results.iter().any(|((id, _), (task, state))| {
@@ -738,12 +763,52 @@ impl App {
                     Status::Done
                 };
                 self.prefs.statuses.insert(label_id, status);
+            }
+            if recorded || update_status {
+                self.monitors
+                    .sync(&self.config, &self.prefs, Instant::now());
                 self.save_preferences();
             }
         } else {
             self.results.remove(&key);
         }
         self.refresh();
+    }
+
+    // An independent task may already have succeeded when its first deadline is added.
+    fn reconcile_monitored_tasks(&mut self) -> bool {
+        let mut changed = false;
+        self.results.retain(|(id, _), (task, state)| {
+            let TaskState::Finished(result) = state else {
+                return true;
+            };
+            let Some(preset) = self.config.matching_task(id, task) else {
+                return false;
+            };
+            if preset.complete_on != task.complete_on {
+                return false;
+            }
+            if result.ok
+                && preset.alarm_cron.is_some()
+                && let Some(label) = self.config.label(id)
+            {
+                changed |= self.prefs.record_completion(label, task, true);
+            }
+            true
+        });
+        for ((id, _), run) in &self.plugins {
+            if run.label_state_current
+                && run.state == Status::Done
+                && self
+                    .config
+                    .matching_task(id, &run.task)
+                    .is_some_and(|t| t.alarm_cron.is_some())
+                && let Some(label) = self.config.label(id)
+            {
+                changed |= self.prefs.record_completion(label, &run.task, true);
+            }
+        }
+        changed
     }
 
     fn reload(&mut self) {
@@ -781,10 +846,11 @@ impl App {
                         prefs_changed = true;
                     }
                 }
+                self.config = config;
+                prefs_changed |= self.reconcile_monitored_tasks();
                 if prefs_changed {
                     self.save_preferences();
                 }
-                self.config = config;
                 self.panel.set_notice("配置已读取".into());
                 self.checked_reset_minute = None;
                 self.check_scheduled_resets();
@@ -970,6 +1036,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     panel.on_edit_task(|id| with_app(|app| app.edit_task(id.as_str())));
     panel.on_cancel_task(|| with_app(App::cancel_task_edit));
     panel.on_save_task(|form| with_app(|app| app.save_task_edit(form)));
+    panel.on_next_alarm(|text| manager::task_editor::next_alarm(&text));
     panel.on_browse_task(|folder| with_app(|app| app.browse_task_path(folder)));
     panel.on_change_completion(|mode, count| with_app(|app| app.change_completion(mode, count)));
     panel.on_show_plan(|open| with_app(|app| app.show_plan(open)));
@@ -1031,6 +1098,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         results: HashMap::new(),
         task_events: mpsc::channel(),
         plugins: HashMap::new(),
+        monitors: Default::default(),
         effects: alarm::Effects::default(),
         clock: Instant::now(),
         checked_reset_minute: None,
@@ -1096,6 +1164,7 @@ mod tests {
             results: HashMap::new(),
             task_events: mpsc::channel(),
             plugins: HashMap::new(),
+            monitors: Default::default(),
             effects: alarm::Effects::default(),
             clock: Instant::now(),
             checked_reset_minute: None,

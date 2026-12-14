@@ -205,6 +205,10 @@ impl App {
         {
             self.close_panel();
         }
+        if matches!(action, LabelAction::Trash | LabelAction::Restore) {
+            self.checked_reset_minute = None;
+            self.check_scheduled_resets();
+        }
         self.save_preferences();
         self.refresh();
     }
