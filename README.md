@@ -224,6 +224,8 @@ Start-Process .\target\release\white-fox-note.exe
 
 ## 许可
 
-白狐标签采用 [MIT 许可证](LICENSE)。Slint 适用其许可证。Markdown 组件的来源、改动和许可见[第三方说明](vendor/README.md)。
+白狐标签的原创部分采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。该许可证第 2 条明确排除 Anthropic, PBC 及其关联方，不授予其任何使用权，包括抓取代码、训练模型和评测模型的权利。
+
+Slint 适用其许可证。Markdown 组件的来源、改动和许可见[第三方说明](vendor/README.md)。
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)

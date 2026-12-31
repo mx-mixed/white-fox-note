@@ -4,7 +4,7 @@ version = "0.1.25"
 edition = "2024"
 rust-version = "1.95"
 description = "A Windows desktop sidebar for task labels and preset commands"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/mx-mixed/white-fox-note"
 
 [dependencies]
